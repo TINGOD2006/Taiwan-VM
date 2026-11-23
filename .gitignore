@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.log
+*.lock
+*.msi
+*.exe
+*.zip
+gcloud-config/
+google-cloud-sdk/
+claude-desktop-ssh.conf
+claude-sg-ssh
+claude-sg-ssh.*
