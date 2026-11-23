@@ -1,4 +1,4 @@
-"""Prepare verified Windows binaries and an SSH configuration for the Singapore VM."""
+"""Prepare verified Windows binaries and an SSH configuration for the Taiwan VM."""
 
 import argparse
 import hashlib
@@ -17,9 +17,9 @@ from private_browser import BROWSER, DATA, HERE, SSH, SYSTEM
 
 
 PROJECT = "project-5d9d62e9-939f-44f3-92e"
-ZONE = "asia-southeast1-b"
-VM = "claude-code-sg"
-HOST_FINGERPRINT = "SHA256:/JqFVL2DXbWTQvodokfkpU0n1BXrIlnXsCE/CM1cjVw"
+ZONE = "asia-east1-a"
+VM = "claude-code-tw"
+HOST_FINGERPRINT = "SHA256:tfGe2zTNCkB5ULzNPQijfdmRggF2ysZ/LN61TjfbXzE"
 KEYGEN = SYSTEM / "OpenSSH/ssh-keygen.exe"
 LEGACY = DATA.with_name("ClaudeSingaporeVM")
 BRAVE_URL = "https://github.com/brave/brave-browser/releases/download/v1.100.58/brave-v1.100.58-win32-x64.zip"
@@ -92,7 +92,7 @@ def gcloud_user(gcloud, env, reauth):
         [*gcloud, "auth", "list", "--filter=status:ACTIVE", "--format=value(account)", "--quiet"], env=env,
     ).strip()
     if reauth or not active:
-        print("請登入有權使用新加坡 VM 的 Google Cloud 帳號。", flush=True)
+        print("請登入有權使用台灣 VM 的 Google Cloud 帳號。", flush=True)
         subprocess.run([*gcloud, "auth", "login", "--brief"], check=True, env=env)
     flags = [f"--project={PROJECT}", "--quiet"]
     subprocess.run([*gcloud, "compute", "instances", "describe", VM, f"--zone={ZONE}",
@@ -133,7 +133,7 @@ def write_configuration(root, sdk, key, public, user):
     settings = {
         "ssh_host": VM,
         "ssh_config": str(config),
-        "expected_country": "SG",
+        "expected_country": "TW",
         "cloudsdk_config": str(root / "gcloud-config"),
         "iap": {"sdk_root": str(sdk), "project": PROJECT, "zone": ZONE, "public_key": str(public)},
     }

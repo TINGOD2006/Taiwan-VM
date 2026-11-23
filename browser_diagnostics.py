@@ -8,7 +8,68 @@ import time
 import urllib.request
 
 
-def probe_page(arguments, profile, url, sdk):
+def verify_privacy_signals(command, expected_language):
+    result = command("Runtime.evaluate", expression="""(async () => {
+        const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        const script = URL.createObjectURL(new Blob([
+            'postMessage(Intl.DateTimeFormat().resolvedOptions().timeZone)'
+        ], {type: 'text/javascript'}));
+        const worker = new Worker(script);
+        const peer = new RTCPeerConnection({iceServers: []});
+        try {
+            const workerZone = await new Promise((resolve, reject) => {
+                worker.onmessage = event => resolve(event.data);
+                worker.onerror = reject;
+            });
+            const iceComplete = new Promise(resolve => {
+                peer.onicegatheringstatechange = () => {
+                    if (peer.iceGatheringState === 'complete') resolve(true);
+                };
+            });
+            peer.createDataChannel('privacy-check');
+            await peer.setLocalDescription(await peer.createOffer());
+            const iceFinished = await Promise.race([
+                iceComplete, new Promise(resolve => setTimeout(() => resolve(false), 4500))
+            ]);
+            return {
+                geolocation: (await navigator.permissions.query({name: 'geolocation'})).state,
+                languages: Array.from(navigator.languages),
+                timezone: timeZone,
+                workerTimezone: workerZone,
+                iceFinished,
+                hostCandidate: /(?:^|\\n)a=candidate:.* typ host(?:\\s|$)/m.test(peer.localDescription.sdp),
+            };
+        } finally {
+            peer.close();
+            worker.terminate();
+            URL.revokeObjectURL(script);
+        }
+    })()""", awaitPromise=True, returnByValue=True)
+    signals = result.get("result", {}).get("value")
+    if not isinstance(signals, dict):
+        raise RuntimeError("Brave 無法完成定位、語言及時區檢查。")
+    if signals.get("geolocation") != "denied":
+        raise RuntimeError("Brave 未封鎖網站定位權限。")
+    languages = [language.lower() for language in signals.get("languages", [])]
+    expected = expected_language.lower()
+    if not languages or languages[0] != expected or any(
+        language not in {expected, expected.split("-")[0]} for language in languages
+    ):
+        raise RuntimeError("Brave 提供的網站語言與專用設定檔不符。")
+    if signals.get("hostCandidate"):
+        raise RuntimeError("Brave WebRTC 傳回本機候選位址。")
+    print(f"Geolocation denied. Browser language: {expected_language}.", flush=True)
+    if signals.get("iceFinished"):
+        print("WebRTC gathering completed without host candidates.", flush=True)
+    else:
+        print("No WebRTC host candidates observed within the diagnostic window.", flush=True)
+    if signals.get("timezone") == signals.get("workerTimezone") == "Asia/Taipei":
+        print("Website and worker see Asia/Taipei from Windows.", flush=True)
+    elif signals.get("timezone") or signals.get("workerTimezone"):
+        print("Windows time zone is visible to website scripts.", flush=True)
+
+
+def probe_page(arguments, profile, url, sdk, *, expected_language=None):
     # Use the WebSocket package from the configured Cloud CLI. No test control
     # port is opened when the real browser shortcut is used.
     sys.path.append(str(sdk / "lib/third_party"))
@@ -61,6 +122,9 @@ def probe_page(arguments, profile, url, sdk):
             result = command("Runtime.evaluate", expression="document.body?.innerText", returnByValue=True)
             body = result.get("result", {}).get("value") or ""
             if country := re.search(r"(?m)^loc=([A-Z]{2})\s*$", body):
+                if expected_language:
+                    connection.settimeout(8)
+                    verify_privacy_signals(command, expected_language)
                 return country[1], None
             time.sleep(0.2)
         raise RuntimeError("Brave's IP test page did not report a result.")

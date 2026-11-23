@@ -27,6 +27,7 @@ SSH = SYSTEM / "OpenSSH" / "ssh.exe"
 CURL = SYSTEM / "curl.exe"
 POWERSHELL = SYSTEM / "WindowsPowerShell" / "v1.0" / "powershell.exe"
 PROXY = "127.0.0.1:17915"
+BROWSER_LANGUAGE = "zh-TW"
 CLAUDE_CODE = "https://claude.ai/code"
 IP_TEST = "https://www.cloudflare.com/cdn-cgi/trace"
 
@@ -55,8 +56,8 @@ def read_connection():
     if not config.is_absolute() or not config.is_file():
         raise ValueError("ssh_config must be an absolute path to a dedicated OpenSSH configuration file.")
     country = options.get("expected_country", "")
-    if country and not re.fullmatch(r"[A-Z]{2}", country):
-        raise ValueError("expected_country must be a two-letter uppercase country code.")
+    if not re.fullmatch(r"[A-Z]{2}", country):
+        raise ValueError("請在 connection.json 設定 expected_country，例如 TW。")
     env = os.environ.copy()
     if sdk_config := options.get("cloudsdk_config"):
         env["CLOUDSDK_CONFIG"] = str(Path(sdk_config))
@@ -79,7 +80,7 @@ def ensure_iap(host, env, iap, *, allow_start):
     if state != "RUNNING":
         actions = {"TERMINATED": "start", "SUSPENDED": "resume"}
         if not allow_start or state not in actions:
-            raise RuntimeError(f"新加坡 VM 目前狀態：{state or '未知'}。")
+            raise RuntimeError(f"VM 目前狀態：{state or '未知'}。")
         reply = input(f"VM 目前為 {state}，啟動後會計費。要啟動嗎？[y/N] ").strip().lower()
         if reply != "y":
             raise RuntimeError("未啟動 VM。")
@@ -93,6 +94,7 @@ def ensure_iap(host, env, iap, *, allow_start):
 def ssh_command(config, host):
     command = [SSH, "-F", config, "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
                "-o", "ExitOnForwardFailure=yes", "-o", "PermitLocalCommand=no",
+               "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "Tunnel=no",
                "-o", "ControlMaster=no", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=20",
                "-o", "ServerAliveCountMax=3"]
     settings = subprocess.run([*command, "-G", host], capture_output=True, text=True, check=True).stdout
@@ -114,7 +116,7 @@ def check_proxy(tunnel, country):
             values = dict(line.split("=", 1) for line in reply.stdout.splitlines() if "=" in line)
             address = ipaddress.ip_address(values.get("ip", ""))
             actual = values.get("loc", "")
-            if not address.is_global or (country and actual != country):
+            if not address.is_global or actual != country:
                 raise RuntimeError(f"代理出口不符預期。國家代碼：{actual or '未知'}。")
             return actual
         time.sleep(0.4)
@@ -122,11 +124,45 @@ def check_proxy(tunnel, country):
 
 
 def browser_flags(profile):
-    return [BROWSER, f"--user-data-dir={profile}", f"--proxy-server=socks5://{PROXY}",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+    return [BROWSER, f"--user-data-dir={profile}", "--profile-directory=Default",
+            f"--proxy-server=socks5://{PROXY}", "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic",
             "--disable-extensions", "--disable-background-networking", "--disable-background-mode",
+            "--disable-sync", "--disable-features=MediaRouter", f"--lang={BROWSER_LANGUAGE}",
             "--no-first-run", "--no-default-browser-check"]
+
+
+def prepare_browser_profile(profile):
+    """Set privacy preferences before Brave starts and revoke older site grants."""
+    preferences = profile / "Default" / "Preferences"
+    original = preferences.read_bytes() if preferences.exists() else b"{}"
+    settings = json.loads(original)
+    browser_profile = settings.setdefault("profile", {})
+    defaults = browser_profile.setdefault("default_content_setting_values", {})
+    blocked = {"geolocation": 2, "geolocation_with_options": {"approximate": 2, "precise": 2},
+               "local_network_access": 2, "local_network": 2, "loopback_network": 2}
+    defaults.update(blocked)
+    content = browser_profile.setdefault("content_settings", {})
+    for key in ("exceptions", "partitioned_exceptions"):
+        exceptions = content.get(key, {})
+        for permission in blocked:
+            exceptions.pop(permission, None)
+    languages = f"{BROWSER_LANGUAGE},{BROWSER_LANGUAGE.split('-')[0]}"
+    settings.setdefault("intl", {}).update(accept_languages=languages, selected_languages=languages)
+    settings.setdefault("webrtc", {})["ip_handling_policy"] = "disable_non_proxied_udp"
+    updated = json.dumps(settings, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if updated == original:
+        return
+    preferences.parent.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(dir=preferences.parent, delete=False)
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(updated)
+        staged.replace(preferences)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -167,14 +203,16 @@ def tunnel_connection(*, allow_start):
 def launch():
     with lock_browser():
         firewall("verify")
+        prepare_browser_profile(PROFILE)
         with tunnel_connection(allow_start=True) as (tunnel, actual):
-            print(f"代理已就緒（{actual or '國家未知'}）。關閉專用 Brave 時會關閉隧道。", flush=True)
+            print(f"代理已就緒（{actual}）。關閉專用 Brave 時會關閉隧道。", flush=True)
             browser = subprocess.Popen([*browser_flags(PROFILE), CLAUDE_CODE])
             while browser.poll() is None and tunnel.poll() is None:
                 time.sleep(0.7)
             if browser.poll() is None:
-                print("代理已斷線。請關閉專用 Brave 後重開捷徑。", flush=True)
-                browser.wait()
+                browser.terminate()
+                browser.wait(timeout=8)
+                raise RuntimeError("代理已斷線，專用 Brave 已關閉。請重開捷徑。")
 
 
 def verify_route():
@@ -183,18 +221,21 @@ def verify_route():
         raise RuntimeError("The Brave route diagnostic needs the configured Google Cloud CLI.")
     sdk = Path(iap["sdk_root"])
 
-    def trace(endpoint=IP_TEST, *, direct=False):
+    def trace(endpoint=IP_TEST, *, direct=False, inspect_privacy=False):
         with tempfile.TemporaryDirectory(prefix="route-test-", dir=DATA, ignore_cleanup_errors=True) as folder:
-            flags = browser_flags(Path(folder))
+            profile = Path(folder)
+            prepare_browser_profile(profile)
+            flags = browser_flags(profile)
             if direct:
                 flags = [part for part in flags if not str(part).startswith(("--proxy-server=", "--host-resolver-rules="))]
                 flags.append("--no-proxy-server")
-            return probe_page(flags, Path(folder), endpoint, sdk)
+            language = BROWSER_LANGUAGE if inspect_privacy else None
+            return probe_page(flags, profile, endpoint, sdk, expected_language=language)
 
     with lock_browser():
         firewall("verify")
         with tunnel_connection(allow_start=False) as (_, country):
-            via_proxy, error = trace()
+            via_proxy, error = trace(inspect_privacy=True)
             if error or via_proxy != country:
                 raise RuntimeError(f"Brave 未能在代理啟用時取得預期出口：{error or via_proxy}。")
             print(f"Brave egress country: {via_proxy}", flush=True)
@@ -202,6 +243,11 @@ def verify_route():
         if error != "net::ERR_PROXY_CONNECTION_FAILED":
             raise RuntimeError("代理已停止，但 Brave 仍可連外。")
         print(f"Brave route unavailable after tunnel shutdown: {error}", flush=True)
+        for target in ("localhost", "127.0.0.1", "[::1]"):
+            _, error = trace(f"http://{target}:17916/")
+            if error != "net::ERR_PROXY_CONNECTION_FAILED":
+                raise RuntimeError("Brave 繞過代理嘗試連接本機位址。")
+        print("IPv4 and IPv6 loopback URLs did not bypass the proxy.", flush=True)
         for version, target in ((4, "1.1.1.1"), (6, "[2606:4700:4700::1111]")):
             _, error = trace(f"https://{target}/cdn-cgi/trace", direct=True)
             if error not in {"net::ERR_NETWORK_ACCESS_DENIED", "net::ERR_ADDRESS_UNREACHABLE",
@@ -216,7 +262,8 @@ def open_remote_terminal():
     command = ('export TERM=xterm-256color; '
                'exec tmux new-session -A -s claude-code-browser -c "$HOME/ClaudeCodeProjects/browser-test"')
     subprocess.run([SSH, "-F", config, "-o", "StrictHostKeyChecking=yes", "-o",
-                    "ClearAllForwardings=yes", "-tt", host, command], env=env, check=True)
+                    "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+                    "-o", "Tunnel=no", "-tt", host, command], env=env, check=True)
 
 
 def main():

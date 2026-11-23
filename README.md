@@ -1,22 +1,28 @@
 # Claude Code 專用 Brave
 
-`Launch-Claude.cmd` 在 Windows 開啟獨立 Brave，瀏覽 `https://claude.ai/code`。Brave 只使用本機 `127.0.0.1:17915` 的 SOCKS5 代理，OpenSSH 透過 Google IAP 接到新加坡 VM。`Remote-Claude-Code.cmd` 則開啟 VM 上的 `tmux`，Claude Code CLI 在該 VM 中工作。
+`Launch-Claude.cmd` 在 Windows 開啟獨立 Brave，瀏覽 `https://claude.ai/code`。Brave 只使用本機 `127.0.0.1:17915` 的 SOCKS5 代理，OpenSSH 透過 Google IAP 接到台灣 VM。`Remote-Claude-Code.cmd` 則開啟 VM 上的 `tmux`，Claude Code CLI 在該 VM 中工作。
 
 ## 首次設定
 
-需要 Windows 10／11 x64、Python 3.11 以上（可從命令列執行 `python`）、Windows OpenSSH Client，以及有既有新加坡 VM 的 IAP 與 OS Login 權限的 Google Cloud 帳號。
+需要 Windows 10／11 x64、Python 3.11 以上（可從命令列執行 `python`）、Windows OpenSSH Client，以及有既有台灣 VM 的 IAP 與 OS Login 權限的 Google Cloud 帳號。
 
 1. 執行 `Setup-Claude.cmd`。它會準備專用 Brave 和 Google Cloud CLI、從官方下載後核對 SHA-256，並在這台電腦建立連線設定。必要時會請你登入 Google Cloud。切換 Google 帳號時，可以執行 `Setup-Claude.cmd reauth`。
 2. 在系統管理員終端切到此資料夾，執行 `python private_browser.py install-firewall`，安裝只套用到專用 Brave 執行檔的規則。
 3. 開啟 `Launch-Claude.cmd`，用專用 Brave 登入 Claude 帳號。可以把此 `.cmd` 的捷徑放到桌面。
 
+從新加坡版更新時，重新執行 `Setup-Claude.cmd` 和第 2 步的防火牆安裝命令。首次設定會改用台灣 VM，既有的專用 Brave 設定檔可繼續使用。
+
 ## 從網頁使用 VM 上的 Claude Code
 
 1. 開啟 `Remote-Claude-Code.cmd`，在既有 VM 的測試專案執行 `~/.local/bin/claude auth login`。把 CLI 顯示的授權網址開在專用 Brave，使用與網頁相同且支援 [Remote Control](https://code.claude.com/docs/en/remote-control#requirements) 的 Claude 訂閱帳號授權。
-2. 在同一個終端執行 `~/.local/bin/claude rc --name "Singapore Claude Code" --spawn session`，確認 Remote Control 和測試專案信任提示。從 `claude.ai/code` 的工作階段列表開啟它。
+2. 在同一個終端執行 `~/.local/bin/claude rc --name "Taiwan Claude Code" --spawn session`，確認 Remote Control 和測試專案信任提示。從 `claude.ai/code` 的工作階段列表開啟它。
 
-要讓工作繼續執行，可按 `Ctrl+B` 後按 `D`，從 `tmux` 分離。重開 `Remote-Claude-Code.cmd` 可以接回終端。關閉 Brave 會關閉瀏覽器代理隧道。
+要讓工作繼續執行，可按 `Ctrl+B` 後按 `D`，從 `tmux` 分離。重開 `Remote-Claude-Code.cmd` 可以接回終端。關閉 Brave 會關閉瀏覽器代理隧道。隧道意外停止時，啟動器會關閉專用 Brave。
 
-啟動器使用 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\browser\brave.exe`，資料在同一資料夾的 `profile` 下。防火牆規則針對這個執行檔封鎖對外的 IPv4 和 IPv6 單播連線，啟動前會檢查規則和代理。可用 `python private_browser.py verify-route` 做出口與斷線測試。更新專用 Brave 時請從 Brave 官方發行頁取得較新的 Windows ZIP，驗證雜湊後維持同一執行檔路徑。
+啟動器使用 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\browser\brave.exe`，資料在同一資料夾的 `profile` 下。防火牆規則針對這個執行檔封鎖對外的 IPv4 和 IPv6 單播連線及所有對外 UDP。啟動前會核對規則與 `connection.json` 指定的出口國家。舊版升級後請用系統管理員權限再執行一次安裝防火牆命令，讓 Windows 補上 UDP 規則。
+
+專用 Brave 取消本機位址的代理例外，限制 WebRTC 的非代理 UDP，停用擴充功能與同步，並在啟動時封鎖網站定位和本機網路權限。專用設定檔使用繁體中文（台灣）語言偏好，台灣 VM 的出口檢查使用 `TW`。關閉專用 Brave 後可執行 `python private_browser.py verify-route`，測試出口與斷線，並檢查定位、語言、WebRTC 本機候選位址與時區可見性。更新專用 Brave 時請從官方發行頁取得較新的 Windows ZIP，驗證雜湊後維持同一執行檔路徑。
+
+Brave 在 Windows 上執行。網站指令碼仍可讀取瀏覽器所提供的 Windows 時區及其他裝置訊號。Google Cloud 會接收本機發出的 IAP 與帳號驗證連線，Claude 帳號也可能帶有先前的地區資料。
 
 Google Cloud 憑證、SSH 私鑰、Brave 設定檔及首次設定產生的 `connection.json` 僅保存在這台電腦。儲存庫內的 `known-hosts` 是用來確認 VM 身分的公開主機金鑰。

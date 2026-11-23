@@ -1,5 +1,5 @@
 {
   "ssh_host": "my-remote-host",
   "ssh_config": "C:/path/to/ssh_config",
-  "expected_country": "SG"
+  "expected_country": "TW"
 }
