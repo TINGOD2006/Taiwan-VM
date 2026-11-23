@@ -1,21 +1,22 @@
-# 新加坡 Claude VM｜Windows 連線工具
+# Claude Code 專用 Brave
 
-這個套件連到現有的 **claude-code-sg**（Google Cloud 新加坡區）。Windows 用 Google IAP／SSH 連線，Claude Desktop 和專案執行都在 Ubuntu VM 上。
+`Launch-Claude.cmd` 在 Windows 開啟獨立 Brave，瀏覽 `https://claude.ai/code`。Brave 只使用本機 `127.0.0.1:17915` 的 SOCKS5 代理，OpenSSH 透過 Google IAP 接到新加坡 VM。`Remote-Claude-Code.cmd` 則開啟 VM 上的 `tmux`，Claude Code CLI 在該 VM 中工作。
 
-## 在另一台電腦開始
+## 首次設定
 
-1. 將下載的 ZIP 完整解壓到資料夾。
-2. 在 Windows 10／11 x64 雙擊 **Claude-VM-Manager.cmd**。電腦需要能上網，並啟用 Windows 的 **OpenSSH Client** 選用功能。
-3. 第一次開啟會準備 Google Cloud CLI 與 Python（已有相容版本就沿用），並請你在瀏覽器登入**原本管理這台 VM 的 Google Cloud 帳號**。
-4. 管理面板出現後，按 **啟動並連線**。它會開啟 VM 裡的 Claude Desktop，再用 Windows 瀏覽器顯示遠端畫面。按 **關閉雲端** 可停機。
+需要 Windows 10／11 x64、Python 3.11 以上（可從命令列執行 `python`）、Windows OpenSSH Client，以及有既有新加坡 VM 的 IAP 與 OS Login 權限的 Google Cloud 帳號。
 
-## 在 Windows 與 VM 之間傳檔
+1. 執行 `Setup-Claude.cmd`。它會準備專用 Brave 和 Google Cloud CLI、從官方下載後核對 SHA-256，並在這台電腦建立連線設定。必要時會請你登入 Google Cloud。切換 Google 帳號時，可以執行 `Setup-Claude.cmd reauth`。
+2. 在系統管理員終端切到此資料夾，執行 `python private_browser.py install-firewall`，安裝只套用到專用 Brave 執行檔的規則。
+3. 開啟 `Launch-Claude.cmd`，用專用 Brave 登入 Claude 帳號。可以把此 `.cmd` 的捷徑放到桌面。
 
-雙擊 **Claude-Project-Transfer.cmd**。選擇要上傳的專案資料夾，或從雲端清單下載一份更新後的副本。檔案經 IAP／SSH 在 Windows 與 VM 之間傳輸。
+## 從網頁使用 VM 上的 Claude Code
 
-## 登入與費用
+1. 開啟 `Remote-Claude-Code.cmd`，在既有 VM 的測試專案執行 `~/.local/bin/claude auth login`。把 CLI 顯示的授權網址開在專用 Brave，使用與網頁相同且支援 [Remote Control](https://code.claude.com/docs/en/remote-control#requirements) 的 Claude 訂閱帳號授權。
+2. 在同一個終端執行 `~/.local/bin/claude rc --name "Singapore Claude Code" --spawn session`，確認 Remote Control 和測試專案信任提示。從 `claude.ai/code` 的工作階段列表開啟它。
 
-- Google Cloud 授權與這台電腦產生的 SSH 私鑰存放於 **%LOCALAPPDATA%\ClaudeSingaporeVM**。ZIP 和 GitHub 儲存庫內只有程式和 VM 的公開主機金鑰。
-- 若第一次用了不同的 Google 帳號，可在命令提示字元進入套件資料夾，再執行 `Claude-VM-Manager.cmd reauth` 重新選擇帳號。
-- Claude 登入、金鑰圈及倉頡都在原本的 Ubuntu VM 上。若出現 **Unlock Keyring**，該視窗需要的是 Ubuntu 金鑰圈的密碼。
-- 管理面板在開啟時查詢狀態。按 **啟動並連線** 才會啟動一台目前已關閉的 VM，Google Cloud 按開機時間計費。
+要讓工作繼續執行，可按 `Ctrl+B` 後按 `D`，從 `tmux` 分離。重開 `Remote-Claude-Code.cmd` 可以接回終端。關閉 Brave 會關閉瀏覽器代理隧道。
+
+啟動器使用 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\browser\brave.exe`，資料在同一資料夾的 `profile` 下。防火牆規則針對這個執行檔封鎖對外的 IPv4 和 IPv6 單播連線，啟動前會檢查規則和代理。可用 `python private_browser.py verify-route` 做出口與斷線測試。更新專用 Brave 時請從 Brave 官方發行頁取得較新的 Windows ZIP，驗證雜湊後維持同一執行檔路徑。
+
+Google Cloud 憑證、SSH 私鑰、Brave 設定檔及首次設定產生的 `connection.json` 僅保存在這台電腦。儲存庫內的 `known-hosts` 是用來確認 VM 身分的公開主機金鑰。

@@ -1,12 +1,10 @@
+connection.json
+firewall-setup.log
 __pycache__/
 *.py[cod]
-*.log
-*.lock
-*.msi
-*.exe
 *.zip
-gcloud-config/
 google-cloud-sdk/
-claude-desktop-ssh.conf
+gcloud-config/
+ssh-config
 claude-sg-ssh
-claude-sg-ssh.*
+claude-sg-ssh.pub

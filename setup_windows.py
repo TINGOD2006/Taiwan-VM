@@ -1,0 +1,170 @@
+"""Prepare verified Windows binaries and an SSH configuration for the Singapore VM."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from private_browser import BROWSER, DATA, HERE, SSH, SYSTEM
+
+
+PROJECT = "project-5d9d62e9-939f-44f3-92e"
+ZONE = "asia-southeast1-b"
+VM = "claude-code-sg"
+HOST_FINGERPRINT = "SHA256:/JqFVL2DXbWTQvodokfkpU0n1BXrIlnXsCE/CM1cjVw"
+KEYGEN = SYSTEM / "OpenSSH/ssh-keygen.exe"
+LEGACY = DATA.with_name("ClaudeSingaporeVM")
+BRAVE_URL = "https://github.com/brave/brave-browser/releases/download/v1.100.58/brave-v1.100.58-win32-x64.zip"
+BRAVE_SHA = "4da0032c59caeb76b5669aed562b399826bd7c2156c685855d461e169b8dd9c8"
+SDK_URL = ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
+           "google-cloud-sdk-594.0.1-windows-x86_64-bundled-python.zip")
+SDK_SHA = "9612ee5a32a13e917fda84a0dce8028264c3fec1e8ca2738d1d43c312c675332"
+
+
+def verified_archive(url, sha256, archive):
+    if not archive.exists():
+        with urllib.request.urlopen(url, timeout=45) as response, archive.open("xb") as target:
+            shutil.copyfileobj(response, target)
+    with archive.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != sha256:
+            raise RuntimeError(f"Downloaded file did not match the expected SHA-256: {archive.name}")
+
+
+def unpack_package(url, sha256, destination, marker, *, cache=None, required=()):
+    if destination.exists():
+        raise RuntimeError(f"Setup found an incomplete package at {destination}.")
+    with tempfile.TemporaryDirectory(dir=DATA, prefix="setup-") as temporary:
+        stage = Path(temporary)
+        archive = cache if cache is not None and cache.is_file() else stage / "package.zip"
+        verified_archive(url, sha256, archive)
+        files = stage / "files"
+        files.mkdir()
+        with zipfile.ZipFile(archive) as package:
+            for entry in package.infolist():
+                entries = entry.filename.rstrip("/").split("/")
+                if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in entries):
+                    raise RuntimeError("The verified ZIP contains an unexpected path.")
+            package.extractall(files)
+        marker_path = Path(marker)
+        parts = marker_path.parts
+        roots = [match.parents[len(parts) - 1] for match in files.rglob(marker_path.name)
+                 if match.is_file() and match.parts[-len(parts):] == parts]
+        if len(roots) != 1 or not all((roots[0] / relative).is_file() for relative in required):
+            raise RuntimeError(f"Setup could not locate {marker} in the verified ZIP.")
+        roots[0].rename(destination)
+
+
+def ensure_sdk():
+    for root in (DATA, LEGACY):
+        sdk = root / "google-cloud-sdk"
+        if (sdk / "platform/bundledpython/python.exe").is_file() and (sdk / "lib/gcloud.py").is_file():
+            return root, sdk
+    print("正在下載並驗證 Google Cloud CLI…", flush=True)
+    sdk = DATA / "google-cloud-sdk"
+    unpack_package(SDK_URL, SDK_SHA, sdk, "lib/gcloud.py", required=("platform/bundledpython/python.exe",))
+    return DATA, sdk
+
+
+def ensure_key(root):
+    key = root / "claude-sg-ssh"
+    public = key.with_suffix(".pub")
+    if not key.exists():
+        subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "ClaudeCodePrivateBrowser", "-f", key],
+                       check=True)
+    generated = subprocess.check_output([KEYGEN, "-y", "-f", key])
+    if not public.exists():
+        public.write_bytes(generated)
+    elif public.read_bytes().split()[:2] != generated.split()[:2]:
+        raise RuntimeError("The existing SSH key files do not match.")
+    return key, public
+
+
+def gcloud_user(gcloud, env, reauth):
+    active = subprocess.check_output(
+        [*gcloud, "auth", "list", "--filter=status:ACTIVE", "--format=value(account)", "--quiet"], env=env,
+    ).strip()
+    if reauth or not active:
+        print("請登入有權使用新加坡 VM 的 Google Cloud 帳號。", flush=True)
+        subprocess.run([*gcloud, "auth", "login", "--brief"], check=True, env=env)
+    flags = [f"--project={PROJECT}", "--quiet"]
+    subprocess.run([*gcloud, "compute", "instances", "describe", VM, f"--zone={ZONE}",
+                    "--format=none", *flags], check=True, env=env)
+    result = subprocess.check_output([*gcloud, "compute", "os-login", "describe-profile",
+                                      "--format=json(posixAccounts)", *flags], env=env)
+    accounts = json.loads(result).get("posixAccounts") or []
+    accounts = [entry for entry in accounts if entry.get("primary")] or accounts
+    if len(accounts) != 1 or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]*", accounts[0].get("username", "")):
+        raise RuntimeError("Google Cloud did not return a unique OS Login username.")
+    return accounts[0]["username"]
+
+
+def write_configuration(root, sdk, key, public, user):
+    def quote(path):
+        return '"' + path.as_posix().replace("%", "%%") + '"'
+
+    bundled_host = HERE / "known-hosts"
+    fingerprint = subprocess.check_output([KEYGEN, "-lf", bundled_host], text=True).split()
+    if len(fingerprint) < 2 or fingerprint[1] != HOST_FINGERPRINT:
+        raise RuntimeError("The bundled public host key does not match the expected VM fingerprint.")
+    known_hosts = DATA / "known-hosts"
+    shutil.copyfile(bundled_host, known_hosts)
+    config = DATA / "ssh-config"
+    python = quote(sdk / "platform/bundledpython/python.exe")
+    gcloud = quote(sdk / "lib/gcloud.py")
+    config.write_text(f"""Host {VM}
+  HostName {VM}
+  HostKeyAlias {VM}
+  User {user}
+  UserKnownHostsFile {quote(known_hosts)}
+  StrictHostKeyChecking yes
+  HostKeyAlgorithms ssh-ed25519
+  IdentityFile {quote(key)}
+  IdentitiesOnly yes
+  ProxyCommand {python} -S {gcloud} compute start-iap-tunnel {VM} 22 --listen-on-stdin --project={PROJECT} --zone={ZONE} --verbosity=warning
+""", encoding="utf-8")
+    settings = {
+        "ssh_host": VM,
+        "ssh_config": str(config),
+        "expected_country": "SG",
+        "cloudsdk_config": str(root / "gcloud-config"),
+        "iap": {"sdk_root": str(sdk), "project": PROJECT, "zone": ZONE, "public_key": str(public)},
+    }
+    (HERE / "connection.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reauth", action="store_true")
+    args = parser.parse_args()
+    if not SSH.is_file() or not KEYGEN.is_file():
+        raise RuntimeError("請啟用 Windows 的 OpenSSH Client 選用功能。")
+    DATA.mkdir(parents=True, exist_ok=True)
+    if not BROWSER.is_file():
+        print("正在下載並驗證專用 Brave…", flush=True)
+        unpack_package(BRAVE_URL, BRAVE_SHA, BROWSER.parent, "brave.exe",
+                       cache=DATA / "brave-v1.100.58-win32-x64.zip")
+    root, sdk = ensure_sdk()
+    key, public = ensure_key(root)
+    env = os.environ.copy()
+    env["CLOUDSDK_CONFIG"] = str(root / "gcloud-config")
+    env["CLOUDSDK_CORE_DISABLE_USAGE_REPORTING"] = "true"
+    gcloud = [sdk / "platform/bundledpython/python.exe", "-S", sdk / "lib/gcloud.py"]
+    user = gcloud_user(gcloud, env, args.reauth)
+    write_configuration(root, sdk, key, public, user)
+    print("設定完成。請依 README 安裝防火牆規則，再開啟 Launch-Claude.cmd。")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+        print(f"設定未完成：{error}", file=sys.stderr)
+        sys.exit(1)
