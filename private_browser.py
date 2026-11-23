@@ -30,6 +30,20 @@ PROXY = "127.0.0.1:17915"
 BROWSER_LANGUAGE = "zh-TW"
 CLAUDE_CODE = "https://claude.ai/code"
 IP_TEST = "https://www.cloudflare.com/cdn-cgi/trace"
+TAIWAN_PROJECT = "project-5d9d62e9-939f-44f3-92e"
+TAIWAN_ZONE = "asia-east1-a"
+TAIWAN_VM = "claude-code-tw"
+START_ACTIONS = {"TERMINATED": "start", "SUSPENDED": "resume"}
+STARTING_STATES = {"PENDING", "PROVISIONING", "STAGING"}
+STOPPING_STATES = {"PENDING_STOP", "STOPPING", "SUSPENDING"}
+
+
+class ProxyUnavailable(RuntimeError):
+    pass
+
+
+class BrowserAlreadyRunning(RuntimeError):
+    pass
 
 
 def firewall(action):
@@ -39,6 +53,7 @@ def firewall(action):
     result = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", (HERE / "firewall.ps1").read_text()],
         env=env, capture_output=True, text=True, errors="replace", timeout=45,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     if result.returncode or "Firewall guard active" not in result.stdout:
         raise RuntimeError((result.stderr or "Windows Firewall guard is not active.").strip())
@@ -65,29 +80,95 @@ def read_connection():
     return host, config, country, env, options.get("iap")
 
 
-def ensure_iap(host, env, iap, *, allow_start):
+def read_taiwan_connection():
+    host, config, country, env, iap = read_connection()
+    if (
+        not iap
+        or country != "TW"
+        or host != TAIWAN_VM
+        or iap.get("zone") != TAIWAN_ZONE
+        or iap.get("project") != TAIWAN_PROJECT
+    ):
+        raise RuntimeError("請執行 Setup-Claude.cmd 設定台灣 VM。")
+    return host, config, country, env, iap
+
+
+def gcloud_command(iap):
+    sdk = Path(iap["sdk_root"])
+    return [sdk / "platform/bundledpython/python.exe", "-S", sdk / "lib/gcloud.py",
+            f"--project={iap['project']}", "--quiet"]
+
+
+def instance_command(host, env, iap, action, output_format, *, timeout):
+    result = subprocess.run(
+        [*gcloud_command(iap), "compute", "instances", action, host,
+         f"--zone={iap['zone']}", f"--format={output_format}"],
+        env=env, capture_output=True, text=True, errors="replace", timeout=timeout,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Google Cloud 操作失敗。")
+    return result.stdout.strip()
+
+
+def instance_status(host, env, iap):
+    state = instance_command(host, env, iap, "describe", "value(status)", timeout=45)
+    if not state:
+        raise RuntimeError("Google Cloud 未回傳 VM 狀態。")
+    return state
+
+
+def set_instance_power(host, env, iap, *, start):
+    target = "RUNNING" if start else "TERMINATED"
+    pending = STARTING_STATES if start else STOPPING_STATES - {"SUSPENDING"}
+    state = instance_status(host, env, iap)
+    if state == target or state in pending:
+        return state
+    actions = START_ACTIONS if start else {"RUNNING": "stop"}
+    if state not in actions:
+        raise RuntimeError(f"VM 目前狀態為 {state}，請等狀態更新後再試。")
+    try:
+        instance_command(host, env, iap, actions[state], "none", timeout=240)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        # A second launcher or the Cloud Console may have completed the same action.
+        state = instance_status(host, env, iap)
+        if state == target or state in pending:
+            return state
+        raise
+    return instance_status(host, env, iap)
+
+
+def wait_for_instance_start(host, env, iap, state):
+    deadline = time.monotonic() + 180
+    while state in STARTING_STATES and time.monotonic() < deadline:
+        time.sleep(4)
+        state = instance_status(host, env, iap)
+    return state
+
+
+def ensure_iap(host, env, iap, *, allow_start, start_without_prompt=False):
     if not iap:
         return
-    sdk = Path(iap["sdk_root"])
-    gcloud = [sdk / "platform/bundledpython/python.exe", "-S", sdk / "lib/gcloud.py"]
-    flags = [f"--project={iap['project']}", "--quiet"]
-    zone = f"--zone={iap['zone']}"
-    compute = [*gcloud, "compute", "instances"]
-    state = subprocess.run(
-        [*compute, "describe", host, zone, *flags, "--format=value(status)"],
-        env=env, capture_output=True, text=True, check=True, timeout=45,
-    ).stdout.strip()
+    state = instance_status(host, env, iap)
+    if start_without_prompt and state in STARTING_STATES:
+        print("等待 VM 啟動…", flush=True)
+        state = wait_for_instance_start(host, env, iap, state)
     if state != "RUNNING":
-        actions = {"TERMINATED": "start", "SUSPENDED": "resume"}
-        if not allow_start or state not in actions:
-            raise RuntimeError(f"VM 目前狀態：{state or '未知'}。")
-        reply = input(f"VM 目前為 {state}，啟動後會計費。要啟動嗎？[y/N] ").strip().lower()
-        if reply != "y":
-            raise RuntimeError("未啟動 VM。")
-        subprocess.run([*compute, actions[state], host, zone, *flags], env=env, check=True, timeout=180)
+        if not allow_start or state not in START_ACTIONS:
+            raise RuntimeError(f"VM 目前狀態：{state}。")
+        if not start_without_prompt:
+            reply = input(f"VM 目前為 {state}，啟動後會計費。要啟動嗎？[y/N] ").strip().lower()
+            if reply != "y":
+                raise RuntimeError("未啟動 VM。")
+        print("正在啟動 VM…", flush=True)
+        state = set_instance_power(host, env, iap, start=True)
+        state = wait_for_instance_start(host, env, iap, state)
+        if state != "RUNNING":
+            raise RuntimeError(f"VM 目前狀態：{state}。")
     subprocess.run(
-        [*gcloud, "compute", "os-login", "ssh-keys", "add", f"--key-file={iap['public_key']}",
-         "--ttl=8h", "--format=none", *flags], env=env, check=True, timeout=45,
+        [*gcloud_command(iap), "compute", "os-login", "ssh-keys", "add",
+         f"--key-file={iap['public_key']}", "--ttl=8h", "--format=none"],
+        env=env, check=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
     )
 
 
@@ -97,7 +178,10 @@ def ssh_command(config, host):
                "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "Tunnel=no",
                "-o", "ControlMaster=no", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=20",
                "-o", "ServerAliveCountMax=3"]
-    settings = subprocess.run([*command, "-G", host], capture_output=True, text=True, check=True).stdout
+    settings = subprocess.run(
+        [*command, "-G", host], capture_output=True, text=True, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ).stdout
     if any(line.split(" ", 1)[0] in {"localforward", "remoteforward", "dynamicforward"}
            for line in settings.splitlines()):
         raise RuntimeError("The dedicated SSH config must not define any port forwarding.")
@@ -110,7 +194,7 @@ def check_proxy(tunnel, country):
         reply = subprocess.run(
             [CURL, "--disable", "--noproxy", "", "--socks5-hostname", PROXY,
              "--fail", "--silent", "--max-time", "5", IP_TEST],
-            capture_output=True, text=True,
+            capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW,
         )
         if reply.returncode == 0 and tunnel.poll() is None:
             values = dict(line.split("=", 1) for line in reply.stdout.splitlines() if "=" in line)
@@ -120,7 +204,7 @@ def check_proxy(tunnel, country):
                 raise RuntimeError(f"代理出口不符預期。國家代碼：{actual or '未知'}。")
             return actual
         time.sleep(0.4)
-    raise RuntimeError("SSH 代理未通過連線檢查。請檢查 ssh-tunnel.log。")
+    raise ProxyUnavailable("SSH 代理未通過連線檢查。請檢查 ssh-tunnel.log。")
 
 
 def browser_flags(profile):
@@ -165,6 +249,19 @@ def prepare_browser_profile(profile):
         staged.unlink(missing_ok=True)
 
 
+def archive_previous_tabs(profile):
+    """Keep the dedicated profile's saved tabs separate from a fresh launch."""
+    profile = profile.resolve()
+    sessions = profile / "Default" / "Sessions"
+    if not sessions.is_dir():
+        return
+    archive = profile / "SavedTabSessions"
+    if sessions.resolve() != sessions or archive.resolve() != archive:
+        raise RuntimeError("專用 Brave 的分頁資料路徑不符預期。")
+    archive.mkdir(exist_ok=True)
+    sessions.rename(archive / str(time.time_ns()))
+
+
 @contextmanager
 def lock_browser():
     DATA.mkdir(parents=True, exist_ok=True)
@@ -173,14 +270,15 @@ def lock_browser():
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as error:
-            raise RuntimeError("專用 Brave 已在執行，請從工作列切換。") from error
+            raise BrowserAlreadyRunning("專用 Brave 已在執行，請從工作列切換。") from error
         yield
 
 
 @contextmanager
-def tunnel_connection(*, allow_start):
-    host, config, country, env, iap = read_connection()
-    ensure_iap(host, env, iap, allow_start=allow_start)
+def tunnel_connection(*, allow_start, start_without_prompt=False):
+    read_target = read_taiwan_connection if start_without_prompt else read_connection
+    host, config, country, env, iap = read_target()
+    ensure_iap(host, env, iap, allow_start=allow_start, start_without_prompt=start_without_prompt)
     address, port = PROXY.split(":")
     with socket.socket() as check:
         check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -188,24 +286,38 @@ def tunnel_connection(*, allow_start):
             check.bind((address, int(port)))
         except OSError as error:
             raise RuntimeError(f"本機代理埠 {port} 已被使用。") from error
+    command = ssh_command(config, host)
+    deadline = time.monotonic() + 65
+    print("正在確認代理出口…", flush=True)
     with (DATA / "ssh-tunnel.log").open("wb") as log:
-        tunnel = subprocess.Popen(ssh_command(config, host), env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=log)
-    try:
-        print("正在確認代理出口…", flush=True)
-        yield tunnel, check_proxy(tunnel, country)
-    finally:
-        if tunnel.poll() is None:
-            tunnel.terminate()
-            tunnel.wait(timeout=8)
+        while True:
+            tunnel = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=log,
+                                      creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                try:
+                    actual = check_proxy(tunnel, country)
+                except ProxyUnavailable:
+                    if not start_without_prompt or time.monotonic() >= deadline:
+                        raise
+                else:
+                    yield tunnel, actual
+                    return
+            finally:
+                if tunnel.poll() is None:
+                    tunnel.terminate()
+                    tunnel.wait(timeout=8)
+            time.sleep(3)
 
 
-def launch():
+def launch(*, start_without_prompt=False):
     with lock_browser():
         firewall("verify")
         prepare_browser_profile(PROFILE)
-        with tunnel_connection(allow_start=True) as (tunnel, actual):
+        with tunnel_connection(allow_start=True, start_without_prompt=start_without_prompt) as (tunnel, actual):
             print(f"代理已就緒（{actual}）。關閉專用 Brave 時會關閉隧道。", flush=True)
+            if start_without_prompt:
+                archive_previous_tabs(PROFILE)
             browser = subprocess.Popen([*browser_flags(PROFILE), CLAUDE_CODE])
             while browser.poll() is None and tunnel.poll() is None:
                 time.sleep(0.7)
@@ -269,9 +381,13 @@ def open_remote_terminal():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("launch", "remote", "verify-firewall", "install-firewall", "verify-route"))
-    action = parser.parse_args().action
+    parser.add_argument("--start-vm", action="store_true", help="Power on the configured Taiwan VM and open Brave.")
+    args = parser.parse_args()
+    action = args.action
+    if args.start_vm and action != "launch":
+        parser.error("--start-vm requires the launch action")
     if action == "launch":
-        launch()
+        launch(start_without_prompt=args.start_vm)
     elif action == "remote":
         open_remote_terminal()
     elif action == "verify-route":

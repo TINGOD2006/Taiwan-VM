@@ -14,11 +14,9 @@ import zipfile
 from pathlib import Path
 
 from private_browser import BROWSER, DATA, HERE, SSH, SYSTEM
+from private_browser import TAIWAN_PROJECT as PROJECT, TAIWAN_VM as VM, TAIWAN_ZONE as ZONE
 
 
-PROJECT = "project-5d9d62e9-939f-44f3-92e"
-ZONE = "asia-east1-a"
-VM = "claude-code-tw"
 HOST_FINGERPRINT = "SHA256:tfGe2zTNCkB5ULzNPQijfdmRggF2ysZ/LN61TjfbXzE"
 KEYGEN = SYSTEM / "OpenSSH/ssh-keygen.exe"
 LEGACY = DATA.with_name("ClaudeSingaporeVM")

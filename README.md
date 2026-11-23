@@ -8,9 +8,18 @@
 
 1. 執行 `Setup-Claude.cmd`。它會準備專用 Brave 和 Google Cloud CLI、從官方下載後核對 SHA-256，並在這台電腦建立連線設定。必要時會請你登入 Google Cloud。切換 Google 帳號時，可以執行 `Setup-Claude.cmd reauth`。
 2. 在系統管理員終端切到此資料夾，執行 `python private_browser.py install-firewall`，安裝只套用到專用 Brave 執行檔的規則。
-3. 開啟 `Launch-Claude.cmd`，用專用 Brave 登入 Claude 帳號。可以把此 `.cmd` 的捷徑放到桌面。
+3. 開啟 `Launch-Taiwan-Claude.cmd`，用專用 Brave 登入 Claude 帳號。
 
 從新加坡版更新時，重新執行 `Setup-Claude.cmd` 和第 2 步的防火牆安裝命令。首次設定會改用台灣 VM，既有的專用 Brave 設定檔可繼續使用。
+
+## 開關台灣 VM
+
+- `Launch-Taiwan-Claude.cmd` 會在背景啟動台灣 VM 並核對 IAP 代理及台灣出口，接著顯示一個 Claude Code 分頁。舊分頁的還原資料會備份在專用設定檔的 `SavedTabSessions` 資料夾。
+- `Manage-Taiwan-VM.cmd` 會開啟電源面板。可以查詢狀態、開機或關機，面板每 15 秒重新整理。
+
+可以把這兩個 `.cmd` 的捷徑放到 Windows 桌面。電源面板使用 Python 的 Tkinter，開關機需要 Google Cloud 帳號具有對該 VM 執行開關機的權限。
+
+關機會中斷雲端正在執行的工作。磁碟與已存檔案會保留。
 
 ## 從網頁使用 VM 上的 Claude Code
 
