@@ -157,7 +157,7 @@ def main():
     gcloud = [sdk / "platform/bundledpython/python.exe", "-S", sdk / "lib/gcloud.py"]
     user = gcloud_user(gcloud, env, args.reauth)
     write_configuration(root, sdk, key, public, user)
-    print("設定完成。請依 README 安裝防火牆規則，再開啟 Launch-Claude.cmd。")
+    print("設定完成。請依 README 安裝防火牆規則，再開啟 Launch-Taiwan-Claude.cmd。")
 
 
 if __name__ == "__main__":

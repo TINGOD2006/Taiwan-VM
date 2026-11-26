@@ -10,6 +10,8 @@
 2. 在系統管理員終端切到此資料夾，執行 `python private_browser.py install-firewall`，安裝只套用到專用 Brave 執行檔的規則。
 3. 開啟 `Launch-Taiwan-Claude.cmd`，用專用 Brave 登入 Claude 帳號。
 
+在另一台 Windows 電腦下載此儲存庫後，照上述步驟設定。用有權連入既有台灣 VM 的 Google Cloud 帳號登入。設定程式會在該台電腦產生 SSH 金鑰及連線設定。
+
 從新加坡版更新時，重新執行 `Setup-Claude.cmd` 和第 2 步的防火牆安裝命令。首次設定會改用台灣 VM，既有的專用 Brave 設定檔可繼續使用。
 
 ## 開關台灣 VM
@@ -23,12 +25,18 @@
 
 ## 從網頁使用 VM 上的 Claude Code
 
+要在自己的台灣 VM 執行命令與存取專案檔案，先從 `Remote-Claude-Code.cmd` 連入 VM，再由 VM 啟動 Remote Control，並用它產生的連結開啟同一工作階段。一般網頁的「新增工作階段」可建立 Anthropic 託管的雲端工作階段。
+
 1. 開啟 `Remote-Claude-Code.cmd`，在既有 VM 的測試專案執行 `~/.local/bin/claude auth login`。把 CLI 顯示的授權網址開在專用 Brave，使用與網頁相同且支援 [Remote Control](https://code.claude.com/docs/en/remote-control#requirements) 的 Claude 訂閱帳號授權。
-2. 在同一個終端執行 `~/.local/bin/claude rc --name "Taiwan Claude Code" --spawn session`，確認 Remote Control 和測試專案信任提示。從 `claude.ai/code` 的工作階段列表開啟它。
+2. 在同一個終端執行 `~/.local/bin/claude rc --name "Taiwan Claude Code" --spawn session`，確認 Remote Control 和測試專案信任提示。點開 VM 印出的工作階段連結。
+
+雲端終端機驗證指定台灣 VM 的 SSH 主機金鑰，關閉本機指令與 SSH 轉發功能，並用獨立的 `tmux` 伺服器限制其行程透過 `sudo` 等方式取得額外權限。
+
+`vm/sshd_config.d/00-claude-vm-hardening.conf` 記錄台灣 VM 上的 SSH 安全設定，供伺服器維護使用。Windows 客戶端連線只需完成上面的首次設定。
 
 要讓工作繼續執行，可按 `Ctrl+B` 後按 `D`，從 `tmux` 分離。重開 `Remote-Claude-Code.cmd` 可以接回終端。關閉 Brave 會關閉瀏覽器代理隧道。隧道意外停止時，啟動器會關閉專用 Brave。
 
-啟動器使用 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\browser\brave.exe`，資料在同一資料夾的 `profile` 下。防火牆規則針對這個執行檔封鎖對外的 IPv4 和 IPv6 單播連線及所有對外 UDP。啟動前會核對規則與 `connection.json` 指定的出口國家。舊版升級後請用系統管理員權限再執行一次安裝防火牆命令，讓 Windows 補上 UDP 規則。
+啟動器使用 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\browser\brave.exe`，資料在同一資料夾的 `profile` 下。防火牆規則針對這個執行檔封鎖對外的 IPv4 和 IPv6 單播連線及所有對外 UDP。啟動前會核對規則與 `connection.json` 指定的出口國家。使用台灣 VM 時，也會比對實際出口 IP 和 Google Cloud 指派給 VM 的外部 IP。舊版升級後請用系統管理員權限再執行一次安裝防火牆命令，讓 Windows 補上 UDP 規則。
 
 專用 Brave 取消本機位址的代理例外，限制 WebRTC 的非代理 UDP，停用擴充功能與同步，並在啟動時封鎖網站定位和本機網路權限。專用設定檔使用繁體中文（台灣）語言偏好，台灣 VM 的出口檢查使用 `TW`。關閉專用 Brave 後可執行 `python private_browser.py verify-route`，測試出口與斷線，並檢查定位、語言、WebRTC 本機候選位址與時區可見性。更新專用 Brave 時請從官方發行頁取得較新的 Windows ZIP，驗證雜湊後維持同一執行檔路徑。
 

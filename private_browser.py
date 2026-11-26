@@ -80,15 +80,15 @@ def read_connection():
     return host, config, country, env, options.get("iap")
 
 
+def is_taiwan_vm(host, iap):
+    return bool(iap) and (host, iap.get("zone"), iap.get("project")) == (
+        TAIWAN_VM, TAIWAN_ZONE, TAIWAN_PROJECT,
+    )
+
+
 def read_taiwan_connection():
     host, config, country, env, iap = read_connection()
-    if (
-        not iap
-        or country != "TW"
-        or host != TAIWAN_VM
-        or iap.get("zone") != TAIWAN_ZONE
-        or iap.get("project") != TAIWAN_PROJECT
-    ):
+    if country != "TW" or not is_taiwan_vm(host, iap):
         raise RuntimeError("請執行 Setup-Claude.cmd 設定台灣 VM。")
     return host, config, country, env, iap
 
@@ -116,6 +116,19 @@ def instance_status(host, env, iap):
     if not state:
         raise RuntimeError("Google Cloud 未回傳 VM 狀態。")
     return state
+
+
+def expected_taiwan_egress(host, env, iap):
+    if not is_taiwan_vm(host, iap):
+        return None
+    details = instance_command(host, env, iap, "describe", "json(networkInterfaces)", timeout=45)
+    ips = set()
+    for nic in json.loads(details).get("networkInterfaces", []):
+        for records, key in (("accessConfigs", "natIP"), ("ipv6AccessConfigs", "externalIpv6")):
+            ips.update(ipaddress.ip_address(record[key]) for record in nic.get(records, []) if record.get(key))
+    if not ips:
+        raise RuntimeError("Google Cloud 未提供台灣 VM 的外部 IP，無法驗證代理出口。")
+    return ips
 
 
 def set_instance_power(host, env, iap, *, start):
@@ -188,7 +201,7 @@ def ssh_command(config, host):
     return [*command, "-N", "-T", "-D", PROXY, host]
 
 
-def check_proxy(tunnel, country):
+def check_proxy(tunnel, country, *, expected_ips=None):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline and tunnel.poll() is None:
         reply = subprocess.run(
@@ -202,6 +215,8 @@ def check_proxy(tunnel, country):
             actual = values.get("loc", "")
             if not address.is_global or actual != country:
                 raise RuntimeError(f"代理出口不符預期。國家代碼：{actual or '未知'}。")
+            if expected_ips is not None and address not in expected_ips:
+                raise RuntimeError("代理出口 IP 與 Google Cloud 指派給台灣 VM 的外部 IP 不符。")
             return actual
         time.sleep(0.4)
     raise ProxyUnavailable("SSH 代理未通過連線檢查。請檢查 ssh-tunnel.log。")
@@ -279,6 +294,7 @@ def tunnel_connection(*, allow_start, start_without_prompt=False):
     read_target = read_taiwan_connection if start_without_prompt else read_connection
     host, config, country, env, iap = read_target()
     ensure_iap(host, env, iap, allow_start=allow_start, start_without_prompt=start_without_prompt)
+    expected_ips = expected_taiwan_egress(host, env, iap)
     address, port = PROXY.split(":")
     with socket.socket() as check:
         check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -296,12 +312,12 @@ def tunnel_connection(*, allow_start, start_without_prompt=False):
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 try:
-                    actual = check_proxy(tunnel, country)
+                    actual = check_proxy(tunnel, country, expected_ips=expected_ips)
                 except ProxyUnavailable:
                     if not start_without_prompt or time.monotonic() >= deadline:
                         raise
                 else:
-                    yield tunnel, actual
+                    yield tunnel, actual, expected_ips
                     return
             finally:
                 if tunnel.poll() is None:
@@ -314,7 +330,7 @@ def launch(*, start_without_prompt=False):
     with lock_browser():
         firewall("verify")
         prepare_browser_profile(PROFILE)
-        with tunnel_connection(allow_start=True, start_without_prompt=start_without_prompt) as (tunnel, actual):
+        with tunnel_connection(allow_start=True, start_without_prompt=start_without_prompt) as (tunnel, actual, _):
             print(f"代理已就緒（{actual}）。關閉專用 Brave 時會關閉隧道。", flush=True)
             if start_without_prompt:
                 archive_previous_tabs(PROFILE)
@@ -333,7 +349,7 @@ def verify_route():
         raise RuntimeError("The Brave route diagnostic needs the configured Google Cloud CLI.")
     sdk = Path(iap["sdk_root"])
 
-    def trace(endpoint=IP_TEST, *, direct=False, inspect_privacy=False):
+    def trace(endpoint=IP_TEST, *, direct=False, inspect_privacy=False, expected_ips=None):
         with tempfile.TemporaryDirectory(prefix="route-test-", dir=DATA, ignore_cleanup_errors=True) as folder:
             profile = Path(folder)
             prepare_browser_profile(profile)
@@ -342,15 +358,17 @@ def verify_route():
                 flags = [part for part in flags if not str(part).startswith(("--proxy-server=", "--host-resolver-rules="))]
                 flags.append("--no-proxy-server")
             language = BROWSER_LANGUAGE if inspect_privacy else None
-            return probe_page(flags, profile, endpoint, sdk, expected_language=language)
+            return probe_page(flags, profile, endpoint, sdk, expected_language=language, expected_ips=expected_ips)
 
     with lock_browser():
         firewall("verify")
-        with tunnel_connection(allow_start=False) as (_, country):
-            via_proxy, error = trace(inspect_privacy=True)
+        with tunnel_connection(allow_start=False) as (_, country, expected_ips):
+            via_proxy, error = trace(inspect_privacy=True, expected_ips=expected_ips)
             if error or via_proxy != country:
                 raise RuntimeError(f"Brave 未能在代理啟用時取得預期出口：{error or via_proxy}。")
             print(f"Brave egress country: {via_proxy}", flush=True)
+            if expected_ips is not None:
+                print("Brave egress IP matches the Taiwan VM's assigned external IP.", flush=True)
         _, error = trace()
         if error != "net::ERR_PROXY_CONNECTION_FAILED":
             raise RuntimeError("代理已停止，但 Brave 仍可連外。")
@@ -369,12 +387,15 @@ def verify_route():
 
 
 def open_remote_terminal():
-    host, config, _, env, iap = read_connection()
+    host, config, _, env, iap = read_taiwan_connection()
     ensure_iap(host, env, iap, allow_start=True)
+    # Use a separate tmux server so this path never attaches to an older admin shell.
     command = ('export TERM=xterm-256color; '
-               'exec tmux new-session -A -s claude-code-browser -c "$HOME/ClaudeCodeProjects/browser-test"')
+               'exec /usr/bin/setpriv --no-new-privs /usr/bin/tmux -L claude-code-vm '
+               'new-session -A -s claude-code-browser -c "$HOME/ClaudeCodeProjects/browser-test"')
     subprocess.run([SSH, "-F", config, "-o", "StrictHostKeyChecking=yes", "-o",
-                    "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+                    "BatchMode=yes", "-o", "PermitLocalCommand=no", "-o", "EscapeChar=none",
+                    "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
                     "-o", "Tunnel=no", "-tt", host, command], env=env, check=True)
 
 

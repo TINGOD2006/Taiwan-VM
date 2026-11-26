@@ -1,5 +1,6 @@
 """Read a neutral network test page in a disposable Brave profile."""
 
+import ipaddress
 import json
 import re
 import subprocess
@@ -69,7 +70,7 @@ def verify_privacy_signals(command, expected_language):
         print("Windows time zone is visible to website scripts.", flush=True)
 
 
-def probe_page(arguments, profile, url, sdk, *, expected_language=None):
+def probe_page(arguments, profile, url, sdk, *, expected_language=None, expected_ips=None):
     # Use the WebSocket package from the configured Cloud CLI. No test control
     # port is opened when the real browser shortcut is used.
     sys.path.append(str(sdk / "lib/third_party"))
@@ -122,6 +123,10 @@ def probe_page(arguments, profile, url, sdk, *, expected_language=None):
             result = command("Runtime.evaluate", expression="document.body?.innerText", returnByValue=True)
             body = result.get("result", {}).get("value") or ""
             if country := re.search(r"(?m)^loc=([A-Z]{2})\s*$", body):
+                if expected_ips is not None:
+                    reported = re.search(r"(?m)^ip=(\S+)\r?$", body)
+                    if reported is None or ipaddress.ip_address(reported[1]) not in expected_ips:
+                        raise RuntimeError("Brave 實際出口 IP 與台灣 VM 的外部 IP 不符。")
                 if expected_language:
                     connection.settimeout(8)
                     verify_privacy_signals(command, expected_language)
