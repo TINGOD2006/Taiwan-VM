@@ -118,17 +118,24 @@ def instance_status(host, env, iap):
     return state
 
 
-def expected_taiwan_egress(host, env, iap):
-    if not is_taiwan_vm(host, iap):
-        return None
-    details = instance_command(host, env, iap, "describe", "json(networkInterfaces)", timeout=45)
+def taiwan_instance_details(host, env, iap):
+    return json.loads(instance_command(host, env, iap, "describe", "json(status,networkInterfaces)", timeout=45))
+
+
+def assigned_external_ips(details):
     ips = set()
-    for nic in json.loads(details).get("networkInterfaces", []):
+    for nic in details.get("networkInterfaces", []):
         for records, key in (("accessConfigs", "natIP"), ("ipv6AccessConfigs", "externalIpv6")):
             ips.update(ipaddress.ip_address(record[key]) for record in nic.get(records, []) if record.get(key))
     if not ips:
         raise RuntimeError("Google Cloud 未提供台灣 VM 的外部 IP，無法驗證代理出口。")
     return ips
+
+
+def expected_taiwan_egress(host, env, iap):
+    if not is_taiwan_vm(host, iap):
+        return None
+    return assigned_external_ips(taiwan_instance_details(host, env, iap))
 
 
 def set_instance_power(host, env, iap, *, start):
@@ -159,10 +166,14 @@ def wait_for_instance_start(host, env, iap, state):
     return state
 
 
-def ensure_iap(host, env, iap, *, allow_start, start_without_prompt=False):
+def ensure_iap(host, env, iap, *, allow_start, start_without_prompt=False, include_egress=False):
     if not iap:
         return
-    state = instance_status(host, env, iap)
+    pinned = include_egress and is_taiwan_vm(host, iap)
+    details = taiwan_instance_details(host, env, iap) if pinned else None
+    state = details.get("status") if details is not None else instance_status(host, env, iap)
+    if not state:
+        raise RuntimeError("Google Cloud 未回傳 VM 狀態。")
     if start_without_prompt and state in STARTING_STATES:
         print("等待 VM 啟動…", flush=True)
         state = wait_for_instance_start(host, env, iap, state)
@@ -178,11 +189,20 @@ def ensure_iap(host, env, iap, *, allow_start, start_without_prompt=False):
         state = wait_for_instance_start(host, env, iap, state)
         if state != "RUNNING":
             raise RuntimeError(f"VM 目前狀態：{state}。")
+    expected_ips = None
+    if details is not None:
+        # A stopped or starting VM's initial metadata may not contain its new external IP.
+        if details.get("status") != "RUNNING":
+            details = taiwan_instance_details(host, env, iap)
+            if details.get("status") != "RUNNING":
+                raise RuntimeError("台灣 VM 已離開運作狀態，請重新開啟捷徑。")
+        expected_ips = assigned_external_ips(details)
     subprocess.run(
         [*gcloud_command(iap), "compute", "os-login", "ssh-keys", "add",
          f"--key-file={iap['public_key']}", "--ttl=8h", "--format=none"],
         env=env, check=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
     )
+    return expected_ips
 
 
 def ssh_command(config, host):
@@ -293,8 +313,8 @@ def lock_browser():
 def tunnel_connection(*, allow_start, start_without_prompt=False):
     read_target = read_taiwan_connection if start_without_prompt else read_connection
     host, config, country, env, iap = read_target()
-    ensure_iap(host, env, iap, allow_start=allow_start, start_without_prompt=start_without_prompt)
-    expected_ips = expected_taiwan_egress(host, env, iap)
+    expected_ips = ensure_iap(host, env, iap, allow_start=allow_start,
+                              start_without_prompt=start_without_prompt, include_egress=True)
     address, port = PROXY.split(":")
     with socket.socket() as check:
         check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
