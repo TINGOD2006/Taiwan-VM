@@ -1,6 +1,12 @@
-# Claude Code 專用 Brave
+# 台灣 VPS Windows 客戶端
 
 `Launch-Claude.cmd` 在 Windows 開啟獨立 Brave，瀏覽 `https://claude.ai/code`。Brave 只使用本機 `127.0.0.1:17915` 的 SOCKS5 代理，OpenSSH 透過 Google IAP 接到台灣 VM。`Remote-Claude-Code.cmd` 則開啟 VM 上的 `tmux`，Claude Code CLI 在該 VM 中工作。
+
+| Windows 入口 | 用途 |
+| --- | --- |
+| `Launch-Taiwan-Claude.cmd` | 開啟 Claude 專用 Brave，連線走台灣 VM。 |
+| `Manage-Taiwan-TUN.cmd` | 啟用或關閉 Windows 全域 TUN，查看路由、斷線封鎖與系統代理。 |
+| `Manage-Taiwan-VM.cmd` | 查詢台灣 VM 狀態、開機或關機。 |
 
 ## 首次設定
 
@@ -19,9 +25,18 @@
 - `Launch-Taiwan-Claude.cmd` 會在背景啟動台灣 VM 並核對 IAP 代理及台灣出口，接著顯示一個 Claude Code 分頁。舊分頁的還原資料會備份在專用設定檔的 `SavedTabSessions` 資料夾。
 - `Manage-Taiwan-VM.cmd` 會開啟電源面板。可以查詢狀態、開機或關機，面板每 15 秒重新整理。
 
-可以把這兩個 `.cmd` 的捷徑放到 Windows 桌面。電源面板使用 Python 的 Tkinter，開關機需要 Google Cloud 帳號具有對該 VM 執行開關機的權限。
+可以把入口的 `.cmd` 捷徑放到 Windows 桌面。兩個控制面板使用 Python 的 Tkinter，開關機需要 Google Cloud 帳號具有對該 VM 執行開關機的權限。
 
 關機會中斷雲端正在執行的工作。磁碟與已存檔案會保留。
+
+## 全域 TUN 與斷線封鎖
+
+1. 先完成首次設定並開啟台灣 VM。另一台 Windows 需使用自己的 Google Cloud 登入和 SSH 金鑰。
+2. 安裝 [v2rayN Windows 含核心版本](https://github.com/2dust/v2rayN/releases)，匯入你自己的台灣 VLESS／REALITY 節點，選擇「全域」路由。使用台灣 VM 的公網 IPv4 和 TCP 443。開啟 v2rayN，讓 TUN 的自動路由與嚴格路由保持啟用。初次接手前，請先關閉 v2rayN 自行啟用的 TUN。
+3. 開啟 `Manage-Taiwan-TUN.cmd`，按「啟用全域 TUN」。面板會從 Google Cloud 讀取 VM 的公網 IPv4，核對選中的節點後再要求 Windows 管理員授權。首輪測試會短暫中斷網路。測試成功後保留斷線封鎖，IPv4 從台灣 VPS 出口，公網 IPv6 封鎖。
+4. 按「關閉全域 TUN」會還原原本的 v2rayN 模式並解除斷線封鎖。要完全使用原網路，再從 v2rayN 選「系統代理 → 清除系統代理」。面板無法開啟時，可執行 `Restore-Taiwan-VPS-Network.cmd`。操作紀錄在 `%ProgramFiles%\TaiwanVpsGuard\status.log`。
+
+TUN 啟用期間請讓 v2rayN 在背景執行。若退出 v2rayN，斷線封鎖仍會生效。Claude Brave 的專用 IAP 代理可以獨立使用，開啟全域 TUN 後，本機其他程式的公網 IPv4 也會使用台灣節點。
 
 ## 從網頁使用 VM 上的 Claude Code
 
@@ -34,7 +49,7 @@
 
 `vm/sshd_config.d/00-claude-vm-hardening.conf` 記錄台灣 VM 上的 SSH 安全設定，供伺服器維護使用。Windows 客戶端連線只需完成上面的首次設定。
 
-要讓工作繼續執行，可按 `Ctrl+B` 後按 `D`，從 `tmux` 分離。重開 `Remote-Claude-Code.cmd` 可以接回終端。關閉 Brave 會關閉瀏覽器代理隧道。隧道意外停止時，啟動器會關閉專用 Brave。
+要讓工作繼續執行，可按 `Ctrl+B` 後按 `D`，從 `tmux` 分離。重開 `Remote-Claude-Code.cmd` 可以接回終端。關閉 Brave 會關閉瀏覽器代理隧道。隧道意外停止時，啟動器會限時重連並重新核對台灣出口 IP。若無法恢復驗證過的隧道，啟動器會關閉專用 Brave。
 
 啟動器使用 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\browser\brave.exe`，資料在同一資料夾的 `profile` 下。防火牆規則針對這個執行檔封鎖對外的 IPv4 和 IPv6 單播連線及所有對外 UDP。啟動前會核對規則與 `connection.json` 指定的出口國家。使用台灣 VM 時，也會比對實際出口 IP 和 Google Cloud 指派給 VM 的外部 IP。舊版升級後請用系統管理員權限再執行一次安裝防火牆命令，讓 Windows 補上 UDP 規則。
 
@@ -42,4 +57,4 @@
 
 Brave 在 Windows 上執行。網站指令碼仍可讀取瀏覽器所提供的 Windows 時區及其他裝置訊號。Google Cloud 會接收本機發出的 IAP 與帳號驗證連線，Claude 帳號也可能帶有先前的地區資料。
 
-Google Cloud 憑證、SSH 私鑰、Brave 設定檔及首次設定產生的 `connection.json` 僅保存在這台電腦。儲存庫內的 `known-hosts` 是用來確認 VM 身分的公開主機金鑰。
+Google Cloud 憑證、SSH 私鑰、VLESS 分享連結和 QR Code、Brave 設定檔及首次設定產生的 `connection.json` 僅保存在各台電腦。儲存庫內的 `known-hosts` 是用來確認 VM 身分的公開主機金鑰。

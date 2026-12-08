@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from browser_diagnostics import probe_page
@@ -221,9 +222,11 @@ def ssh_command(config, host):
     return [*command, "-N", "-T", "-D", PROXY, host]
 
 
-def check_proxy(tunnel, country, *, expected_ips=None):
+def check_proxy(tunnel, country, *, expected_ips=None, cancelled=None):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline and tunnel.poll() is None:
+        if cancelled is not None and cancelled():
+            break
         reply = subprocess.run(
             [CURL, "--disable", "--noproxy", "", "--socks5-hostname", PROXY,
              "--fail", "--silent", "--max-time", "5", IP_TEST],
@@ -298,9 +301,9 @@ def archive_previous_tabs(profile):
 
 
 @contextmanager
-def lock_browser():
+def lock_browser(lock_name="browser.lock"):
     DATA.mkdir(parents=True, exist_ok=True)
-    with (DATA / "browser.lock").open("a+b") as lock:
+    with (DATA / lock_name).open("a+b") as lock:
         lock.seek(0)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
@@ -309,12 +312,16 @@ def lock_browser():
         yield
 
 
-@contextmanager
-def tunnel_connection(*, allow_start, start_without_prompt=False):
+def prepare_tunnel(*, allow_start, start_without_prompt):
     read_target = read_taiwan_connection if start_without_prompt else read_connection
     host, config, country, env, iap = read_target()
     expected_ips = ensure_iap(host, env, iap, allow_start=allow_start,
                               start_without_prompt=start_without_prompt, include_egress=True)
+    return ssh_command(config, host), env, country, expected_ips
+
+
+@contextmanager
+def verified_tunnel(command, env, country, expected_ips, *, retry, cancelled=None):
     address, port = PROXY.split(":")
     with socket.socket() as check:
         check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -322,45 +329,80 @@ def tunnel_connection(*, allow_start, start_without_prompt=False):
             check.bind((address, int(port)))
         except OSError as error:
             raise RuntimeError(f"本機代理埠 {port} 已被使用。") from error
-    command = ssh_command(config, host)
     deadline = time.monotonic() + 65
     print("正在確認代理出口…", flush=True)
-    with (DATA / "ssh-tunnel.log").open("wb") as log:
+    with (DATA / "ssh-tunnel.log").open("ab") as log:
         while True:
+            if cancelled is not None and cancelled():
+                raise ProxyUnavailable("專用 Brave 已關閉。")
+            log.write(f"\n[{datetime.now().isoformat(timespec='seconds')}] Starting SSH tunnel.\n".encode())
+            log.flush()
             tunnel = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=log,
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 try:
-                    actual = check_proxy(tunnel, country, expected_ips=expected_ips)
+                    actual = check_proxy(tunnel, country, expected_ips=expected_ips, cancelled=cancelled)
                 except ProxyUnavailable:
-                    if not start_without_prompt or time.monotonic() >= deadline:
+                    if (not retry or time.monotonic() >= deadline
+                            or (cancelled is not None and cancelled())):
                         raise
                 else:
+                    log.write(b"Verified Taiwan exit.\n")
+                    log.flush()
                     yield tunnel, actual, expected_ips
                     return
             finally:
                 if tunnel.poll() is None:
                     tunnel.terminate()
                     tunnel.wait(timeout=8)
+                log.write(f"SSH tunnel exited with status {tunnel.returncode}.\n".encode())
+                log.flush()
             time.sleep(3)
+
+
+@contextmanager
+def tunnel_connection(*, allow_start, start_without_prompt=False):
+    settings = prepare_tunnel(allow_start=allow_start, start_without_prompt=start_without_prompt)
+    with verified_tunnel(*settings, retry=start_without_prompt) as connection:
+        yield connection
 
 
 def launch(*, start_without_prompt=False):
     with lock_browser():
         firewall("verify")
         prepare_browser_profile(PROFILE)
-        with tunnel_connection(allow_start=True, start_without_prompt=start_without_prompt) as (tunnel, actual, _):
-            print(f"代理已就緒（{actual}）。關閉專用 Brave 時會關閉隧道。", flush=True)
-            if start_without_prompt:
-                archive_previous_tabs(PROFILE)
-            browser = subprocess.Popen([*browser_flags(PROFILE), CLAUDE_CODE])
-            while browser.poll() is None and tunnel.poll() is None:
-                time.sleep(0.7)
-            if browser.poll() is None:
+        settings = prepare_tunnel(allow_start=True, start_without_prompt=start_without_prompt)
+        browser = None
+
+        def browser_closed():
+            return browser is not None and browser.poll() is not None
+
+        try:
+            while not browser_closed():
+                reconnecting = browser is not None
+                if reconnecting:
+                    firewall("verify")
+                with verified_tunnel(*settings, retry=start_without_prompt or reconnecting,
+                                     cancelled=browser_closed) as (tunnel, actual, _):
+                    if browser_closed():
+                        return
+                    if browser is None:
+                        if start_without_prompt:
+                            archive_previous_tabs(PROFILE)
+                        browser = subprocess.Popen([*browser_flags(PROFILE), CLAUDE_CODE])
+                    print(f"代理已就緒（{actual}）。關閉專用 Brave 時會關閉隧道。", flush=True)
+                    while not browser_closed() and tunnel.poll() is None:
+                        time.sleep(0.7)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            if browser is None:
+                raise
+            if not browser_closed():
+                raise RuntimeError(f"IAP 代理無法恢復，已關閉專用 Brave。\n{error}") from error
+        finally:
+            if browser is not None and not browser_closed():
                 browser.terminate()
                 browser.wait(timeout=8)
-                raise RuntimeError("代理已斷線，專用 Brave 已關閉。請重開捷徑。")
 
 
 def verify_route():
