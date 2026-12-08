@@ -5,8 +5,7 @@
 | Windows 入口 | 用途 |
 | --- | --- |
 | `Launch-Taiwan-Claude.cmd` | 開啟 Claude 專用 Brave，連線走台灣 VM。 |
-| `Manage-Taiwan-TUN.cmd` | 啟用或關閉 Windows 全域 TUN，查看路由、斷線封鎖與系統代理。 |
-| `Manage-Taiwan-VM.cmd` | 查詢台灣 VM 狀態、開機或關機。 |
+| `Manage-Taiwan-VM.cmd` 或 `Manage-Taiwan-TUN.cmd` | 在同一面板開關 VM 與全域 TUN，並查看路由、斷線封鎖及系統代理。 |
 
 ## 首次設定
 
@@ -23,11 +22,11 @@
 ## 開關台灣 VM
 
 - `Launch-Taiwan-Claude.cmd` 會在背景啟動台灣 VM 並核對 IAP 代理及台灣出口，接著顯示一個 Claude Code 分頁。舊分頁的還原資料會備份在專用設定檔的 `SavedTabSessions` 資料夾。
-- `Manage-Taiwan-VM.cmd` 會開啟電源面板。可以查詢狀態、開機或關機，面板每 15 秒重新整理。
+- `Manage-Taiwan-VM.cmd` 會開啟台灣 VPS 控制面板。可在同一個視窗開關 VM、啟用或關閉 Windows 全域 TUN。也可從 `Manage-Taiwan-TUN.cmd` 開啟同一個面板。
 
-可以把入口的 `.cmd` 捷徑放到 Windows 桌面。兩個控制面板使用 Python 的 Tkinter，開關機需要 Google Cloud 帳號具有對該 VM 執行開關機的權限。
+可以把入口的 `.cmd` 捷徑放到 Windows 桌面。控制面板使用 Python 的 Tkinter，開關機需要 Google Cloud 帳號具有對該 VM 執行開關機的權限。
 
-關機會中斷雲端正在執行的工作。磁碟與已存檔案會保留。
+關機會中斷雲端正在執行的工作與台灣代理。若斷線封鎖仍啟用，可從同一個面板關閉全域 TUN，恢復本機網路。磁碟與已存檔案會保留。
 
 ## 全域 TUN 與斷線封鎖
 
