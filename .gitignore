@@ -8,3 +8,15 @@ gcloud-config/
 ssh-config
 claude-sg-ssh
 claude-sg-ssh.pub
+binConfigs/
+guiConfigs/
+guiLogs/
+*.etl
+*.pcap*
+*.ppk
+*.pem
+*.key
+*.log
+*Reality*.txt
+*Reality*.json
+*Reality*.png

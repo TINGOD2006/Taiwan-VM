@@ -25,6 +25,12 @@ $rules=@(Get-NetFirewallRule -PolicyStore ActiveStore -Name 'TaiwanVpsGuard-*' -
 $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
 $valid=@($rules | Where-Object {$_.Enabled -eq 'True' -and $_.Direction -eq 'Outbound' -and $_.Action -eq 'Block'})
 $guard=Join-Path $env:ProgramFiles 'TaiwanVpsGuard'
+$health = $null
+$healthPath = Join-Path $guard 'health.json'
+if (Test-Path -LiteralPath $healthPath) {
+    try { $health = Get-Content -Raw -LiteralPath $healthPath | ConvertFrom-Json } catch { $health = $null }
+}
+$monitor = Get-ScheduledTask -TaskName 'TaiwanVpsGuard-AutoCheck' -ErrorAction SilentlyContinue
 $proxy=Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 [ordered]@{
     nic=($route | Select-Object -ExpandProperty InterfaceAlias -First 1)
@@ -34,6 +40,9 @@ $proxy=Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVe
     pac=[bool]$proxy.AutoConfigURL
     managed=(Test-Path -LiteralPath (Join-Path $guard 'state.json'))
     recovery=(Test-Path -LiteralPath (Join-Path $guard 'Restore.ps1'))
+    automatic=($null -ne $monitor -and $monitor.State -ne 'Disabled')
+    health=$health.status
+    age=([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$health.checked)
     client=[bool](Get-Process -Name v2rayN -ErrorAction SilentlyContinue)
 } | ConvertTo-Json -Compress
 """
@@ -42,6 +51,10 @@ $ErrorActionPreference='Stop'
 $arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$env:TW_PANEL_SCRIPT+'"'
 if($env:TW_PANEL_MODE -eq 'restore') {
     $arguments+=' -Restore'
+} elseif($env:TW_PANEL_MODE -eq 'recover') {
+    $arguments+=' -Recover'
+} elseif($env:TW_PANEL_MODE -eq 'automatic') {
+    $arguments+=' -EnableAuto'
 } else {
     $arguments+=' -VpsAddress '+$env:TW_PANEL_VPS
 }
@@ -74,8 +87,13 @@ def describe(s):
     nic = s.get("nic") or ""
     tun = any(word in nic.lower() for word in ("singbox", "sing-box", "wintun", "v2ray", "tun"))
     can_restore = s["managed"] and s["recovery"]
-    can_start = bool(nic and s["client"] and not (s["managed"] or s["rules"] or tun))
-    if s["guarded"] and tun and can_restore:
+    conflict = "surfshark" in nic.lower()
+    can_start = bool(nic and s["client"] and not (s["managed"] or s["rules"] or tun or conflict))
+    if conflict:
+        title = "Surfshark 正在接管路由，請先中斷 Surfshark"
+    elif s["guarded"] and can_restore and s.get("health") in ("blocked", "recovering"):
+        title = "正在重連台灣 TUN" if s["health"] == "recovering" else "台灣出口未通過驗證，斷線封鎖已啟用"
+    elif s["guarded"] and tun and can_restore:
         title = "全域 TUN 已啟用"
     elif s["guarded"] and not tun:
         title = "TUN 未連線 · 斷線封鎖已啟用"
@@ -86,21 +104,24 @@ def describe(s):
     return title, tun, can_start, can_restore
 
 
-def switch(enable):
+def switch(enable, *, recover=False, install_auto=False):
     script = HERE / "TaiwanVpsGuard.ps1" if enable else GUARD / "Restore.ps1"
     if not script.is_file():
         raise RuntimeError("找不到操作腳本：" + str(script))
     log = GUARD / "status.log"
     offset = log.stat().st_size if log.exists() else 0
     address = ""
-    if enable:
+    if enable and not recover:
         host, _, _, env, iap = read_taiwan_connection()
         ipv4 = [ip for ip in expected_taiwan_egress(host, env, iap) if ip.version == 4 and ip.is_global]
         if len(ipv4) != 1:
             raise RuntimeError("台灣 VM 必須有且只有一個可核對的公網 IPv4。")
         address = str(ipv4[0])
+    mode = "enable" if enable else "restore"
+    if recover:
+        mode = "automatic" if install_auto else "recover"
     result = powershell(ELEVATE, {**os.environ, "TW_PANEL_SCRIPT": str(script),
-                                  "TW_PANEL_MODE": "enable" if enable else "restore",
+                                  "TW_PANEL_MODE": mode,
                                   "TW_PANEL_VPS": address})
     if result.returncode == 1223:
         raise RuntimeError("已取消 Windows 管理員授權。")
@@ -126,7 +147,8 @@ class Panel:
         self.version = 0
         self.timer = None
         self.switching = False
-        self.can_start = self.can_restore = False
+        self.can_start = self.can_restore = self.can_recover = False
+        self.install_auto = False
         self.status = tk.StringVar(value="正在讀取網路狀態…")
         self.feedback = tk.StringVar()
         self.fields = {}
@@ -138,7 +160,7 @@ class Panel:
                  font=("Microsoft JhengHei UI", 12, "bold")).pack(anchor="w", pady=(11, 8))
         box = tk.Frame(body, bg="white", padx=12, pady=9)
         box.pack(fill="x")
-        for index, name in enumerate(("IPv4 對外路由", "斷線封鎖", "Windows 系統代理")):
+        for index, name in enumerate(("IPv4 對外路由", "斷線封鎖", "自動檢查與重連", "Windows 系統代理")):
             self.fields[name] = tk.StringVar(value="讀取中")
             tk.Label(box, text=name, bg="white", fg="#475854").grid(row=index, column=0, sticky="w", pady=3)
             tk.Label(box, textvariable=self.fields[name], bg="white", fg="#152621").grid(
@@ -151,7 +173,7 @@ class Panel:
         for button in (self.on, self.off):
             button.pack(side="left", padx=(0, 8))
         self.refresh.pack(side="right")
-        tk.Label(body, text="啟用時會短暫斷網驗證。關閉時會解除斷線封鎖，恢復原本的系統代理模式。",
+        tk.Label(body, text="啟用後每分鐘自動檢查，關閉面板後仍會執行。按「關閉全域 TUN」才會停止重連並解除封鎖。",
                  wraplength=480, justify="left", bg="#f4f6f4", fg="#53635f").pack(anchor="w")
         tk.Label(body, textvariable=self.feedback, wraplength=480, justify="left",
                  bg="#f4f6f4", fg="#354842").pack(anchor="w", pady=8)
@@ -161,7 +183,11 @@ class Panel:
 
     def controls(self):
         available = not (self.switching or self.power_busy())
-        self.on.configure(state="normal" if available and self.can_start else "disabled")
+        label = "啟用全域 TUN"
+        if self.can_recover:
+            label = "啟用自動重連" if self.install_auto else "檢查並重連 TUN"
+        self.on.configure(text=label,
+                          state="normal" if available and (self.can_start or self.can_recover) else "disabled")
         self.off.configure(state="normal" if available and self.can_restore else "disabled")
 
     def cancel_timer(self):
@@ -169,14 +195,17 @@ class Panel:
             self.root.after_cancel(self.timer)
             self.timer = None
 
-    def worker(self, mode):
+    def worker(self, mode, *, recover=False):
         self.version += 1
         version = self.version
         def work():
             error = ""
             try:
                 if mode is not None:
-                    switch(mode)
+                    if recover:
+                        switch(mode, recover=True, install_auto=self.install_auto)
+                    else:
+                        switch(mode)
             except Exception as exc:
                 error = str(exc)
             try:
@@ -195,16 +224,21 @@ class Panel:
         self.worker(None)
 
     def action(self, enable):
-        if self.switching or self.power_busy() or not (self.can_start if enable else self.can_restore):
+        if self.switching or self.power_busy() or not (
+            (self.can_start or self.can_recover) if enable else self.can_restore
+        ):
             return
+        recover = enable and self.can_recover
         self.cancel_timer()
         self.switching = True
         self.controls()
         self.power_changed(False)
         self.refresh.state(["disabled"])
-        self.status.set("正在啟用全域 TUN…" if enable else "正在解除封鎖並恢復原模式…")
+        self.status.set("正在安裝自動重連排程…" if recover and self.install_auto else
+                        "正在檢查台灣出口，連續失敗才重連，斷線封鎖啟用中…" if recover else
+                        "正在啟用全域 TUN…" if enable else "正在解除封鎖並恢復原模式…")
         self.feedback.set("請留意 Windows 管理員授權視窗。切換期間請保持面板開啟。")
-        self.worker(enable)
+        self.worker(enable, recover=recover)
 
     def drain(self):
         while not self.results.empty():
@@ -218,10 +252,24 @@ class Panel:
                 self.status.set(title)
                 self.fields["IPv4 對外路由"].set(s["nic"] or "無可用路由")
                 self.fields["斷線封鎖"].set("已啟用" if s["guarded"] else "規則不完整" if s["rules"] else "已關閉")
+                auto = "已關閉"
+                if s["managed"] and s.get("automatic"):
+                    auto = "每分鐘檢查"
+                    if not s["guarded"]:
+                        auto = "封鎖規則異常，暫停重連"
+                    elif s.get("age", 0) > 180:
+                        auto = "檢查逾時，請確認排程"
+                    elif s.get("health") == "blocked":
+                        auto = "等待重試"
+                    elif s.get("health") == "healthy":
+                        auto = "台灣出口已驗證"
+                self.fields["自動檢查與重連"].set(auto)
                 self.fields["Windows 系統代理"].set("已啟用" if s["manual"] else "自動設定腳本" if s["pac"] else "已關閉")
                 self.can_start, self.can_restore = start, restore
-                if mode is True and not (s["guarded"] and tun and restore):
-                    error = error or "尚未確認 TUN 與防火牆均已生效。"
+                self.can_recover = restore and s["guarded"] and "surfshark" not in (s["nic"] or "").lower()
+                self.install_auto = self.can_recover and not s["automatic"]
+                if mode is True and not (s["guarded"] and restore and s["automatic"]):
+                    error = error or "尚未確認 TUN 保護及自動重連排程均已生效。"
                 if mode is False and (s["managed"] or tun or s["rules"]):
                     error = error or "尚未確認全域 TUN 已完全還原。"
                 hint = "請先開啟 v2rayN 並選取台灣節點。" if not s["client"] and not restore else ""
@@ -231,6 +279,7 @@ class Panel:
                 for field in self.fields.values():
                     field.set("無法確認")
                 self.can_start = False
+                self.can_recover = False
                 self.can_restore = (GUARD / "state.json").is_file() and (GUARD / "Restore.ps1").is_file()
                 self.feedback.set(error)
             self.controls()

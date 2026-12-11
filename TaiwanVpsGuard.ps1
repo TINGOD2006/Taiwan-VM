@@ -1,4 +1,4 @@
-param([switch]$Restore, [string]$VpsAddress)
+param([switch]$Restore, [switch]$Recover, [switch]$EnableAuto, [switch]$AutoCheck, [string]$VpsAddress)
 $ErrorActionPreference = 'Stop'
 $guard = Join-Path $env:ProgramFiles 'TaiwanVpsGuard'
 $stateFile = Join-Path $guard 'state.json'
@@ -6,13 +6,63 @@ $recovery = Join-Path $guard 'Restore.ps1'
 $group = 'TaiwanVpsGuard'
 $watchdog = 'TaiwanVpsGuard-Rollback'
 $normalStart = 'TaiwanVpsGuard-RestoreClient'
+$monitor = 'TaiwanVpsGuard-AutoCheck'
+$healthFile = Join-Path $guard 'health.json'
+$routeFile = Join-Path $guard 'managed-route.json'
+$sysPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator permission is required.' }
 function Log($message) { Add-Content -LiteralPath (Join-Path $guard 'status.log') -Value ("{0:s} {1}" -f (Get-Date),$message) }
-function Set-Tun($root, [bool]$enabled) {
+function Set-GuardHealth([string]$status, [int]$failures = 0) {
+    $now = [DateTimeOffset]::UtcNow
+    $delay = if ($failures) { [math]::Min(300, 60 * [math]::Pow(2, [math]::Min(3,$failures-1))) } else { 0 }
+    $value = @{status=$status; checked=$now.ToUnixTimeSeconds(); failures=$failures; retryAfter=$now.AddSeconds($delay).ToUnixTimeSeconds()}
+    $tmp = Join-Path $guard ('health-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($tmp,($value | ConvertTo-Json -Compress))
+        if (Test-Path -LiteralPath $healthFile) {
+            [IO.File]::Replace($tmp,$healthFile,"$tmp.bak")
+            [IO.File]::Delete("$tmp.bak")
+        }
+        else { [IO.File]::Move($tmp,$healthFile) }
+    } finally { if (Test-Path -LiteralPath $tmp) { [IO.File]::Delete($tmp) } }
+}
+function Register-GuardMonitor {
+    $who=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $arguments='-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -AutoCheck' -f $recovery
+    $action=New-ScheduledTaskAction -Execute $sysPs -Argument $arguments -WorkingDirectory $guard
+    $timer=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $login=New-ScheduledTaskTrigger -AtLogOn -User $who
+    $principal=New-ScheduledTaskPrincipal -UserId $who -RunLevel Highest -LogonType Interactive
+    $options=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
+    $null=Register-ScheduledTask -TaskName $monitor -Action $action -Trigger @($timer,$login) -Principal $principal -Settings $options -Force
+}
+function Install-GuardMonitor([string]$clientRoot) {
+    # The scheduled action runs only from the administrator-owned installation.
+    $hash=(Get-FileHash -LiteralPath (Join-Path $clientRoot 'v2rayN.exe') -Algorithm SHA256).Hash
+    if ($PSCommandPath -ne $recovery) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $recovery -Force
+    }
+    $hash | Set-Content -LiteralPath (Join-Path $guard 'client.sha256') -Encoding ASCII
+    Set-GuardHealth 'starting'
+    Register-GuardMonitor
+}
+function Set-Tun($root, [bool]$enabled, $previousOptions = $null) {
     $path = Join-Path $root 'guiConfigs\guiNConfig.json'
     $json = [IO.File]::ReadAllText($path) | ConvertFrom-Json
     $json.TunModeItem.EnableTun = $enabled
+    if ($enabled) {
+        $json.TunModeItem.AutoRoute = $true
+        $json.TunModeItem.StrictRoute = $true
+        $json.TunModeItem.Stack = 'gvisor'
+        $json.TunModeItem.Mtu = 1280
+        $json.TunModeItem.EnableIPv6Address = $false
+        $json.TunModeItem.EnableLegacyProtect = $true
+    } elseif ($previousOptions) {
+        foreach ($key in @('AutoRoute','StrictRoute','Stack','Mtu','EnableIPv6Address','EnableLegacyProtect')) {
+            $json.TunModeItem.$key = $previousOptions.$key
+        }
+    }
     $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
     [IO.File]::WriteAllText($tmp,($json | ConvertTo-Json -Depth 99),[Text.UTF8Encoding]::new($false))
     $backup = "$tmp.bak"
@@ -29,49 +79,97 @@ function Stop-Client($root) {
         }
     }
 }
+function Remove-ManagedRoute {
+    if (!(Test-Path -LiteralPath $routeFile)) {return}
+    $owned=Get-Content -Raw -LiteralPath $routeFile | ConvertFrom-Json
+    Assert-IPv4 $owned.endpoint
+    Assert-IPv4 $owned.gateway
+    $route=@{DestinationPrefix=($owned.endpoint+'/32');InterfaceIndex=$owned.index;NextHop=$owned.gateway}
+    $persistent=Get-NetRoute @route -PolicyStore PersistentStore -ErrorAction SilentlyContinue
+    if (!$persistent) {
+        Get-NetRoute @route -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+            Where-Object RouteMetric -eq 1 | Remove-NetRoute -Confirm:$false
+    }
+    Remove-Item -LiteralPath $routeFile
+}
+function Sync-ManagedRoute([string]$endpoint) {
+    # Scope the bypass to the VM. Re-evaluate the gateway after logon or roaming.
+    $prefix=$endpoint+'/32'
+    $adapters=@(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')
+    $wired=@($adapters | Where-Object InterfaceType -eq 6 | Select-Object -ExpandProperty ifIndex)
+    $routes=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceIndex -in $adapters.ifIndex -and $_.NextHop -ne '0.0.0.0' } |
+        Sort-Object @{Expression={if ($_.InterfaceIndex -in $wired) {0} else {1}}},
+                    @{Expression={[int]$_.RouteMetric + [int]$_.InterfaceMetric}})
+    if (!$routes.Count) {return}
+    $best=$routes[0]
+    if (Test-Path -LiteralPath $routeFile) {
+        $owned=Get-Content -Raw -LiteralPath $routeFile | ConvertFrom-Json
+        if ($owned.index -ne $best.InterfaceIndex -or $owned.gateway -ne $best.NextHop -or $owned.endpoint -ne $endpoint) {
+            Remove-ManagedRoute
+        }
+    }
+    if (Get-NetRoute -DestinationPrefix $prefix -PolicyStore ActiveStore -ErrorAction SilentlyContinue) {return}
+    $record=@{endpoint=$endpoint;index=$best.InterfaceIndex;gateway=$best.NextHop}
+    $null=New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $best.InterfaceIndex -NextHop $best.NextHop -RouteMetric 1 -PolicyStore ActiveStore
+    try {
+        $record | ConvertTo-Json -Compress | Set-Content -LiteralPath $routeFile -Encoding ASCII
+    } catch {
+        Remove-NetRoute -DestinationPrefix $prefix -InterfaceIndex $best.InterfaceIndex -NextHop $best.NextHop -PolicyStore ActiveStore -Confirm:$false
+        throw
+    }
+}
 function Restore-Network {
     $saved=Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
-    Get-NetFirewallRule -PolicyStore PersistentStore -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    if(Get-ScheduledTask -TaskName $monitor -ErrorAction SilentlyContinue){
+        Unregister-ScheduledTask -TaskName $monitor -Confirm:$false
+    }
     Stop-Client $saved.root
-    Set-Tun $saved.root ([bool]$saved.tun)
+    Set-Tun $saved.root ([bool]$saved.tun) $saved.previousOptions
+    Remove-ManagedRoute
+    Get-NetFirewallRule -PolicyStore PersistentStore -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Start-ScheduledTask -TaskName $normalStart
     Start-Sleep -Seconds 2
     Unregister-ScheduledTask -TaskName $watchdog -Confirm:$false -ErrorAction SilentlyContinue
     Log 'Restored original TUN setting and removed only TaiwanVpsGuard rules.'
     Remove-Item -LiteralPath $stateFile
+    Remove-Item -LiteralPath $healthFile,(Join-Path $guard 'client.sha256') -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $normalStart -Confirm:$false -ErrorAction SilentlyContinue
 }
-if ($Restore) {
-    if(Test-Path -LiteralPath $stateFile){Restore-Network}
-    exit
-}
-$parsedAddress = $null
-if ($VpsAddress -notmatch '^(\d{1,3}\.){3}\d{1,3}$' -or ![Net.IPAddress]::TryParse($VpsAddress, [ref]$parsedAddress) -or $parsedAddress.ToString() -ne $VpsAddress) {
-    throw 'Start the guard from Manage-Taiwan-TUN.cmd with a verified VPS IPv4.'
+if (@(@($Restore,$Recover,$EnableAuto,$AutoCheck) | Where-Object {$_}).Count -gt 1) {throw 'Choose one TUN operation.'}
+function Assert-IPv4([string]$address) {
+    $parsedAddress = $null
+    if ($address -notmatch '^(\d{1,3}\.){3}\d{1,3}$' -or ![Net.IPAddress]::TryParse($address, [ref]$parsedAddress) -or $parsedAddress.ToString() -ne $address) {
+        throw 'A verified VPS IPv4 is required.'
+    }
 }
 $vps = $VpsAddress
-if (Test-Path -LiteralPath $guard) {
-    if ((Get-Item -LiteralPath $guard).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Unexpected guard path'}
-    if(Test-Path -LiteralPath $stateFile){throw 'Guard already active or awaiting recovery'}
-} else { $null=New-Item -ItemType Directory -Path $guard }
-Copy-Item -LiteralPath $PSCommandPath -Destination $recovery -Force
-function Wait-TaiwanEgress([string]$url,[string]$phase) {
+if ((Test-Path -LiteralPath $guard) -and
+    ((Get-Item -LiteralPath $guard).Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Unexpected guard path'}
+function Wait-TaiwanEgress([string]$url,[string]$phase,[switch]$CheckExisting) {
     # An installed TUN route can precede a working Windows DNS resolver.
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     $attempt = 0
     do {
         $attempt++
-        $result = & "$env:SystemRoot\System32\curl.exe" --disable --noproxy '*' -4 -fs --connect-timeout 6 --max-time 10 $url
+        if ($CheckExisting -and $attempt % 2 -eq 0) {
+            $probeUrl = 'https://speed.cloudflare.com/cdn-cgi/trace'
+        } else {
+            $probeUrl = $url
+        }
+        $result = & "$env:SystemRoot\System32\curl.exe" --disable --noproxy '*' -4 -fs --connect-timeout 6 --max-time 10 $probeUrl
         $code = $LASTEXITCODE
         if ($code -eq 0) {
             $trace = $result -join [Environment]::NewLine
             if ($trace -notmatch "(?m)^ip=$([regex]::Escape($vps))\s*$" -or $trace -notmatch '(?m)^loc=TW\s*$') {
                 throw "$phase returned an unexpected egress; aborting."
             }
-            Log "$phase passed on attempt $attempt."
+            if (!$AutoCheck -or $attempt -gt 1) { Log "$phase passed on attempt $attempt." }
+            if ($CheckExisting) { return $true }
             return
         }
         Log "$phase waiting for tunnel/DNS (attempt $attempt, curl $code)."
+        if ($CheckExisting -and $attempt -ge 3) { return $false }
         Start-Sleep -Seconds 2
     } while ($deadline.Elapsed.TotalSeconds -lt 42)
     throw "$phase timed out waiting for a verified Taiwan exit (curl $code)."
@@ -96,12 +194,22 @@ function Test-DnsAnswer {
     } catch [Net.Sockets.SocketException] {return $false}
     finally {$udp.Dispose()}
 }
+function Get-SelectedInternetRoute([string]$destination) {
+    Find-NetRoute -RemoteIPAddress $destination -ErrorAction SilentlyContinue |
+        Where-Object DestinationPrefix | Select-Object -First 1
+}
+function Assert-NoSurfsharkConflict([string]$endpoint) {
+    foreach ($destination in @('1.1.1.1','203.0.113.1',$endpoint)) {
+        $selected = Get-SelectedInternetRoute $destination
+        if ($selected.InterfaceAlias -match 'Surfshark') {
+            throw 'Surfshark controls the active route. Disconnect Surfshark before starting or reconnecting Taiwan TUN.'
+        }
+    }
+}
 function Get-TunnelAddress {
-    $routes=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object {
-        $_.InterfaceAlias -match 'sing.?box|wintun|v2ray|^tun' -and $_.DestinationPrefix -match '^(0\.0\.0\.0/(0|1)|128\.0\.0\.0/1|0\.0\.0\.0/2)$'
-    })
-    if(!$routes.Count){return}
-    $idx=$routes[0].InterfaceIndex
+    $selected = Get-SelectedInternetRoute '1.1.1.1'
+    if ($selected.InterfaceAlias -notmatch 'sing.?box|wintun|v2ray|^tun') { return }
+    $idx=$selected.InterfaceIndex
     Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $idx | Where-Object {$_.IPAddress -notlike '169.254.*'} | Select-Object -First 1
 }
 function Start-TunClient($root) {
@@ -136,45 +244,158 @@ function RangesOutside([string]$address) {
         }
     }
 }
+function Proxy-Address($root) {
+    $x=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'binConfigs\config.json') | ConvertFrom-Json
+    $out=@($x.outbounds | Where-Object tag -eq 'proxy')
+    if($out.Count -ne 1 -or $out[0].protocol -ne 'vless' -or $out[0].streamSettings.security -ne 'reality'){throw 'Select the Taiwan VLESS / REALITY node in v2rayN.'}
+    $destination = if ($out[0].settings.address) {$out[0].settings} else {@($out[0].settings.vnext)}
+    $destination = @($destination)
+    if($destination.Count -ne 1 -or $destination[0].port -ne 443){throw 'The selected v2rayN node must use port 443.'}
+    Assert-IPv4 $destination[0].address
+    return $destination[0].address
+}
+function Assert-GuardRules([string]$endpoint) {
+    $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
+    if ($profiles.Count -ne 3 -or @($profiles | Where-Object {$_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False'}).Count) {
+        throw 'Windows Firewall cannot enforce local rules'
+    }
+    $rules = @(Get-NetFirewallRule -Group $group -PolicyStore ActiveStore | Where-Object {
+        $_.Enabled -eq 'True' -and $_.Direction -eq 'Outbound' -and $_.Action -eq 'Block' -and $_.Profile -eq 'Any'
+    })
+    if (Compare-Object @("$group-V4","$group-V6","$group-NIC") @($rules.Name)) {throw 'Existing TUN guard is incomplete.'}
+    $v4 = $rules | Where-Object Name -eq "$group-V4" | Get-NetFirewallAddressFilter
+    $v6 = $rules | Where-Object Name -eq "$group-V6" | Get-NetFirewallAddressFilter
+    $nic = $rules | Where-Object Name -eq "$group-NIC"
+    $addresses = $nic | Get-NetFirewallAddressFilter
+    $aliases = @(($nic | Get-NetFirewallInterfaceFilter).InterfaceAlias)
+    $expected = @(RangesOutside $endpoint)
+    if ((Compare-Object $expected @($v4.RemoteAddress)) -or (Compare-Object $expected @($addresses.RemoteAddress))) {
+        throw 'The selected VPS does not match the existing firewall guard.'
+    }
+    if ($v6.RemoteAddress -notcontains '::2-feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' -or $v6.LocalAddress -notcontains 'Any' -or $addresses.LocalAddress -notcontains 'Any') {
+        throw 'Unexpected IP scope on the existing guard.'
+    }
+    foreach ($adapter in @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')) {
+        if ($adapter.Name -notin $aliases) {throw 'A physical adapter is outside the existing firewall guard.'}
+    }
+    $address=Get-TunnelAddress
+    if ($address -and (Compare-Object @(RangesOutside $address.IPAddress) @($v4.LocalAddress))) {
+        throw 'Unexpected tunnel address. Guard remains enabled.'
+    }
+}
+
+function Invoke-GuardOperation {
+if ($Restore) {
+    if(Test-Path -LiteralPath $stateFile){Restore-Network}
+    return
+}
+if ($Recover -or $AutoCheck -or $EnableAuto) {
+    if (!(Test-Path -LiteralPath $stateFile -PathType Leaf)) {
+        if ($AutoCheck) {return}
+        throw 'No managed TUN session to recover.'
+    }
+    if (Get-ScheduledTask -TaskName $watchdog -ErrorAction SilentlyContinue) {throw 'A TUN transition is in progress.'}
+    $saved = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
+    $root = $saved.root
+    $vps = Proxy-Address $root
+    Assert-GuardRules $vps
+    if ($EnableAuto) {
+        Install-GuardMonitor $root
+        Log 'Automatic guarded TUN checks enabled.'
+        return
+    }
+    $failures=0
+    if ($AutoCheck -and (Test-Path -LiteralPath $healthFile)) {
+        $health=Get-Content -Raw -LiteralPath $healthFile | ConvertFrom-Json
+        $failures=[int]$health.failures
+    }
+    try {
+        Assert-NoSurfsharkConflict $vps
+        Sync-ManagedRoute $vps
+        if (Get-TunnelAddress) {
+            if (Wait-TaiwanEgress 'https://www.cloudflare.com/cdn-cgi/trace' 'Existing TUN' -CheckExisting) {
+                Set-GuardHealth 'healthy'
+                return
+            }
+            Log 'Three consecutive egress checks failed. Performing one guarded reconnect.'
+        } elseif ($AutoCheck) {
+            # Allow roaming or a just-started TUN to settle without stopping the client.
+            foreach ($attempt in 1..2) {
+                Start-Sleep -Seconds 3
+                if (Get-TunnelAddress) {return}
+            }
+        }
+        if ($AutoCheck -and $health.retryAfter -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {return}
+        if (!(Test-Path -LiteralPath $stateFile) -or (Get-ScheduledTask -TaskName $watchdog -ErrorAction SilentlyContinue)) {
+            throw 'The guard changed during connection checks.'
+        }
+        Assert-NoSurfsharkConflict $vps
+        Assert-GuardRules $vps
+        if ($AutoCheck) {
+            $pinned=Get-Content -LiteralPath (Join-Path $guard 'client.sha256') -TotalCount 1
+            if ((Get-FileHash -LiteralPath (Join-Path $root 'v2rayN.exe')).Hash -ne $pinned) {
+                throw 'The v2rayN executable changed. Re-enable automatic checks from the panel.'
+            }
+        }
+        Set-GuardHealth 'recovering' $failures
+        Log 'Recovering TUN with existing firewall guard still active.'
+        Stop-Client $root
+        Set-Tun $root $true
+        $null = Start-TunClient $root
+        Assert-GuardRules $vps
+        Wait-TaiwanEgress 'https://www.cloudflare.com/cdn-cgi/trace' 'Recovered DNS/HTTPS'
+        Set-GuardHealth 'healthy'
+        Log 'RECOVERED: Taiwan route verified; existing guard preserved.'
+        return
+    } catch {
+        Set-GuardHealth 'blocked' ($failures+1)
+        Log ("FAILED: "+$_.Exception.Message)
+        throw
+    }
+}
+if(@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {$_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False'}).Count){throw 'Windows Firewall cannot enforce local rules'}
+Assert-IPv4 $vps
+Assert-NoSurfsharkConflict $vps
 $current=@(Get-Process v2rayN)
 if($current.Count -ne 1){throw 'Expected exactly one running v2rayN client'}
 $root=Split-Path -Parent $current[0].Path
-$cfg=Get-Content -Raw -LiteralPath (Join-Path $root 'guiConfigs\guiNConfig.json') | ConvertFrom-Json
-$x=Get-Content -Raw -LiteralPath (Join-Path $root 'binConfigs\config.json') | ConvertFrom-Json
-$out=@($x.outbounds | Where-Object tag -eq 'proxy')
-if($out.Count -ne 1 -or $out[0].protocol -ne 'vless' -or $out[0].streamSettings.security -ne 'reality'){throw 'Select the Taiwan VLESS / REALITY node in v2rayN.'}
-$destination = if ($out[0].settings.address) {$out[0].settings} else {@($out[0].settings.vnext)}
-$destination = @($destination)
-if($destination.Count -ne 1 -or $destination[0].address -ne $vps -or $destination[0].port -ne 443){throw 'The selected v2rayN node does not match the Taiwan VM IP and port 443.'}
-if($cfg.TunModeItem.EnableTun -or !$cfg.TunModeItem.AutoRoute -or !$cfg.TunModeItem.StrictRoute){throw 'Unexpected initial TUN settings'}
-if(@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {$_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False'}).Count){throw 'Windows Firewall cannot enforce local rules'}
+$cfg=[IO.File]::ReadAllText((Join-Path $root 'guiConfigs\guiNConfig.json')) | ConvertFrom-Json
+if ((Proxy-Address $root) -ne $vps){throw 'The selected v2rayN node does not match the Taiwan VM IP.'}
+if($cfg.TunModeItem.EnableTun){throw 'Disable the standalone v2rayN TUN first.'}
+$keys=@('AutoRoute','StrictRoute','Stack','Mtu','EnableIPv6Address','EnableLegacyProtect')
+foreach ($key in $keys) {
+    if ($key -notin $cfg.TunModeItem.PSObject.Properties.Name) {throw 'Unsupported v2rayN settings. Use the version from Setup-Taiwan-TUN.cmd.'}
+}
+$options=$cfg.TunModeItem | Select-Object -Property $keys
+if(Test-Path -LiteralPath $stateFile){throw 'Guard already active or awaiting recovery'}
 if(Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue){throw 'Guard rules already exist'}
 if((Get-ScheduledTask -TaskName $watchdog -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName $normalStart -ErrorAction SilentlyContinue)){throw 'Guard task names already in use'}
+if (!(Test-Path -LiteralPath $guard)) { $null=New-Item -ItemType Directory -Path $guard }
+Copy-Item -LiteralPath $PSCommandPath -Destination $recovery -Force
 $who=[Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action=New-ScheduledTaskAction -Execute (Join-Path $root 'v2rayN.exe') -WorkingDirectory $root
 $limited=New-ScheduledTaskPrincipal -UserId $who -RunLevel Limited -LogonType Interactive
 $null=Register-ScheduledTask -TaskName $normalStart -Action $action -Principal $limited
-@{root=$root;tun=$false} | ConvertTo-Json | Set-Content -LiteralPath $stateFile
-$sysPs=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+@{root=$root;tun=$false;previousOptions=$options} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stateFile -Encoding UTF8
 try {
-    $recoverAction=New-ScheduledTaskAction -Execute $sysPs -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Restore' -f $recovery)
-    $when=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(7)
-    $high=New-ScheduledTaskPrincipal -UserId $who -RunLevel Highest -LogonType Interactive
-    $opts=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $null=Register-ScheduledTask -TaskName $watchdog -Principal $high -Trigger $when -Action $recoverAction -Settings $opts
-    Log 'Recovery task armed. Switching existing global v2rayN profile to TUN.'
-    Stop-Client $root
-    Set-Tun $root $true
-    $address=Start-TunClient $root
+    Sync-ManagedRoute $vps
+    # Protect the physical uplinks before the first client restart.
     $rule=@{Direction='Outbound';Action='Block';Profile='Any';Group=$group;PolicyStore='PersistentStore';Enabled='True'}
-    $local=@(RangesOutside $address.IPAddress)
     $remote=@(RangesOutside $vps)
-    $null=New-NetFirewallRule @rule -Name "$group-V4" -DisplayName "$group physical IPv4 guard" -LocalAddress $local -RemoteAddress $remote
-    $null=New-NetFirewallRule @rule -Name "$group-V6" -DisplayName "$group IPv6 guard" -RemoteAddress '::2-feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
     $physical=@(Get-NetAdapter -Physical | Where-Object Status -ne 'Not Present' | Select-Object -ExpandProperty Name)
     if(!$physical.Count){throw 'No physical network adapters found'}
     $null=New-NetFirewallRule @rule -Name "$group-NIC" -DisplayName "$group physical interfaces" -InterfaceAlias $physical -RemoteAddress $remote
-    if(@(Get-NetFirewallRule -Group $group -PolicyStore ActiveStore | Where-Object {$_.Enabled -eq 'True' -and $_.Action -eq 'Block'}).Count -ne 3){throw 'Firewall rules missing from ActiveStore'}
+    $null=New-NetFirewallRule @rule -Name "$group-V6" -DisplayName "$group IPv6 guard" -RemoteAddress '::2-feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    if (@(Get-NetFirewallRule -Group $group -PolicyStore ActiveStore | Where-Object {$_.Enabled -eq 'True' -and $_.Action -eq 'Block'}).Count -ne 2) {
+        throw 'Physical interface protection is not ready.'
+    }
+    Stop-Client $root
+    Set-Tun $root $true
+    $address=Start-TunClient $root
+    $local=@(RangesOutside $address.IPAddress)
+    $null=New-NetFirewallRule @rule -Name "$group-V4" -DisplayName "$group physical IPv4 guard" -LocalAddress $local -RemoteAddress $remote
+    Assert-GuardRules $vps
+    Install-GuardMonitor $root
     Wait-TaiwanEgress 'https://1.1.1.1/cdn-cgi/trace' 'Protected numeric IPv4'
     Wait-TaiwanEgress 'https://www.cloudflare.com/cdn-cgi/trace' 'Protected DNS/HTTPS'
     Log 'Hostname and numeric IPv4 HTTPS egress verified; public IPv6 explicitly blocked.'
@@ -187,10 +408,37 @@ try {
     $restored=Start-TunClient $root
     if($restored.IPAddress -ne $address.IPAddress){throw 'TUN address changed after restart'}
     Wait-TaiwanEgress 'https://www.cloudflare.com/cdn-cgi/trace' 'Post-interruption DNS/HTTPS'
-    Log 'COMMITTED: Taiwan route restored with persistent guard.'
-    Unregister-ScheduledTask -TaskName $watchdog -Confirm:$false
+    Set-GuardHealth 'healthy'
+    Log 'COMMITTED: Taiwan route restored with persistent guard and automatic recovery.'
 } catch {
     Log ("FAILED: "+$_.Exception.Message)
-    Restore-Network
+    Set-GuardHealth 'blocked' 1
     throw
+}
+}
+
+# Serialize panel actions and scheduled checks, including across desktop sessions.
+if (!(Test-Path -LiteralPath $guard)) {
+    if ($AutoCheck -or $Restore) {exit}
+    $null=New-Item -ItemType Directory -Path $guard -Force
+}
+$lockPath=Join-Path $guard 'operation.lock'
+$deadline=(Get-Date).AddSeconds(150)
+$lock=$null
+while (!$lock) {
+    try {
+        $lock=[IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+    } catch [IO.IOException] {
+        if ($AutoCheck) {exit}
+        if ((Get-Date) -ge $deadline) {throw 'Another TUN operation is still running.'}
+        Start-Sleep -Milliseconds 400
+    }
+}
+try {
+    Invoke-GuardOperation
+} finally {
+    $lock.Dispose()
+}
+if ($EnableAuto -and (Test-Path -LiteralPath $stateFile)) {
+    Start-ScheduledTask -TaskName $monitor
 }

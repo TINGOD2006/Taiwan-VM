@@ -13,7 +13,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from private_browser import BROWSER, DATA, HERE, SSH, SYSTEM
+from private_browser import BROWSER, DATA, HERE, POWERSHELL, SSH, SYSTEM
 from private_browser import TAIWAN_PROJECT as PROJECT, TAIWAN_VM as VM, TAIWAN_ZONE as ZONE
 
 
@@ -25,6 +25,9 @@ BRAVE_SHA = "4da0032c59caeb76b5669aed562b399826bd7c2156c685855d461e169b8dd9c8"
 SDK_URL = ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
            "google-cloud-sdk-594.0.1-windows-x86_64-bundled-python.zip")
 SDK_SHA = "9612ee5a32a13e917fda84a0dce8028264c3fec1e8ca2738d1d43c312c675332"
+V2RAY_URL = "https://github.com/2dust/v2rayN/releases/download/7.25.6/v2rayN-windows-64.zip"
+V2RAY_SHA = "9b94718c2a214a246b04dec84b9a27f1f0ced8489c2dd25eb80a0fbb806bd13f"
+V2RAY_FILES = ("bin/xray/xray.exe", "bin/sing_box/sing-box.exe")
 
 
 def verified_archive(url, sha256, archive):
@@ -69,6 +72,30 @@ def ensure_sdk():
     sdk = DATA / "google-cloud-sdk"
     unpack_package(SDK_URL, SDK_SHA, sdk, "lib/gcloud.py", required=("platform/bundledpython/python.exe",))
     return DATA, sdk
+
+
+def prepare_tun():
+    import tkinter  # Check that this Python can run the panel before downloading.
+
+    if not tkinter.TkVersion or not (SYSTEM / "curl.exe").is_file():
+        raise RuntimeError("請安裝支援 Tk 的 Python 和 Windows curl.exe。")
+    running = subprocess.check_output(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+         "@(Get-Process -Name v2rayN -ErrorAction SilentlyContinue).Count"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ).strip()
+    if running == b"1":
+        print("沿用正在執行的 v2rayN。", flush=True)
+        return None
+    if running != b"0":
+        raise RuntimeError("請只保留一個 v2rayN 程序。")
+    folder = DATA / "v2rayN-7.25.6"
+    if not folder.exists():
+        print("正在準備 v2rayN、Xray 與 sing-box…", flush=True)
+        unpack_package(V2RAY_URL, V2RAY_SHA, folder, "v2rayN.exe", required=V2RAY_FILES)
+    if not all((folder / name).is_file() for name in ("v2rayN.exe", *V2RAY_FILES)):
+        raise RuntimeError(f"v2rayN 安裝不完整，請檢查 {folder}")
+    return folder / "v2rayN.exe"
 
 
 def ensure_key(root):
@@ -141,11 +168,14 @@ def write_configuration(root, sdk, key, public, user):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reauth", action="store_true")
+    parser.add_argument("--tun", action="store_true", help="Prepare v2rayN and the Taiwan TUN control panel")
     args = parser.parse_args()
     if not SSH.is_file() or not KEYGEN.is_file():
         raise RuntimeError("請啟用 Windows 的 OpenSSH Client 選用功能。")
     DATA.mkdir(parents=True, exist_ok=True)
-    if not BROWSER.is_file():
+    if args.tun:
+        client = prepare_tun()
+    elif not BROWSER.is_file():
         print("正在下載並驗證專用 Brave…", flush=True)
         unpack_package(BRAVE_URL, BRAVE_SHA, BROWSER.parent, "brave.exe",
                        cache=DATA / "brave-v1.100.58-win32-x64.zip")
@@ -157,12 +187,20 @@ def main():
     gcloud = [sdk / "platform/bundledpython/python.exe", "-S", sdk / "lib/gcloud.py"]
     user = gcloud_user(gcloud, env, args.reauth)
     write_configuration(root, sdk, key, public, user)
+    if args.tun:
+        if client:
+            subprocess.Popen([client], cwd=client.parent)
+        print("請在 v2rayN 匯入並選取自己的台灣節點，選擇全域路由。由控制面板啟用 TUN。", flush=True)
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        subprocess.Popen([pythonw if pythonw.is_file() else sys.executable, HERE / "vm_manager.py"],
+                         cwd=HERE, creationflags=subprocess.CREATE_NO_WINDOW)
+        return
     print("設定完成。請依 README 安裝防火牆規則，再開啟 Launch-Taiwan-Claude.cmd。")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+    except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"設定未完成：{error}", file=sys.stderr)
         sys.exit(1)

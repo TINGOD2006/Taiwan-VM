@@ -4,10 +4,22 @@
 
 | Windows 入口 | 用途 |
 | --- | --- |
+| `Setup-Taiwan-TUN.cmd` | 新電腦首次安裝全域 TUN、準備 Google Cloud 連線並開啟控制面板。 |
 | `Launch-Taiwan-Claude.cmd` | 開啟 Claude 專用 Brave，連線走台灣 VM。 |
 | `Manage-Taiwan-VM.cmd` 或 `Manage-Taiwan-TUN.cmd` | 在同一面板開關 VM 與全域 TUN，並查看路由、斷線封鎖及系統代理。 |
 
-## 首次設定
+## 新電腦首次使用全域 TUN
+
+在 Windows 10／11 x64 上，用可批准 UAC 的帳戶操作。先安裝 Python 3.11 以上（含 Tk，並加入 PATH），啟用 Windows OpenSSH Client。要準備有權管理現有 VM 的 Google Cloud 帳戶，並透過私人管道取得自己的 VLESS／REALITY 節點。
+
+1. 下載本儲存庫的 ZIP，完整解壓到固定的可寫入資料夾，雙擊 `Setup-Taiwan-TUN.cmd`。它會驗證並準備 Google Cloud CLI，建立本機 SSH 金鑰和 `connection.json`，登入 Google Cloud 後開啟面板。只使用 TUN 可跳過下方的 Brave 設定。
+2. 已開啟的 v2rayN 會沿用。若未開啟，設定程式會從官方下載並核對 v2rayN 7.25.6 x64 含核心版本，放在 `%LOCALAPPDATA%\ClaudeCodePrivateBrowser\v2rayN-7.25.6`。之後可從此處啟動 `v2rayN.exe`。
+3. 由面板確認台灣 VM 已開機。將自己的節點匯入 v2rayN，設為使用中的伺服器，選擇「全域」路由。節點需使用此 VM 公網 IPv4 和 TCP 443。先中斷 Surfshark，並讓 v2rayN 的 TUN 開關保持關閉。
+4. 按面板的「啟用全域 TUN」並批准 UAC。首次驗證會短暫中斷連線。看到「台灣出口已驗證」和「斷線封鎖已啟用」後即可使用。日常使用請開 `Manage-Taiwan-TUN.cmd`。
+
+若舊版已啟用斷線封鎖，從新資料夾開啟面板，按「啟用自動重連」就能接手現有工作階段。重新下載後若缺少本機連線設定，請在這台電腦重新執行設定程式。切換帳戶可執行 `Setup-Taiwan-TUN.cmd reauth`。
+
+## Claude 專用 Brave 首次設定
 
 需要 Windows 10／11 x64、Python 3.11 以上（可從命令列執行 `python`）、Windows OpenSSH Client，以及有既有台灣 VM 的 IAP 與 OS Login 權限的 Google Cloud 帳號。
 
@@ -30,12 +42,11 @@
 
 ## 全域 TUN 與斷線封鎖
 
-1. 先完成首次設定並開啟台灣 VM。另一台 Windows 需使用自己的 Google Cloud 登入和 SSH 金鑰。
-2. 安裝 [v2rayN Windows 含核心版本](https://github.com/2dust/v2rayN/releases)，匯入你自己的台灣 VLESS／REALITY 節點，選擇「全域」路由。使用台灣 VM 的公網 IPv4 和 TCP 443。開啟 v2rayN，讓 TUN 的自動路由與嚴格路由保持啟用。初次接手前，請先關閉 v2rayN 自行啟用的 TUN。
-3. 開啟 `Manage-Taiwan-TUN.cmd`，按「啟用全域 TUN」。面板會從 Google Cloud 讀取 VM 的公網 IPv4，核對選中的節點後再要求 Windows 管理員授權。首輪測試會短暫中斷網路。測試成功後保留斷線封鎖，IPv4 從台灣 VPS 出口，公網 IPv6 封鎖。
-4. 按「關閉全域 TUN」會還原原本的 v2rayN 模式並解除斷線封鎖。要完全使用原網路，再從 v2rayN 選「系統代理 → 清除系統代理」。面板無法開啟時，可執行 `Restore-Taiwan-VPS-Network.cmd`。操作紀錄在 `%ProgramFiles%\TaiwanVpsGuard\status.log`。
+面板先比對 Google Cloud 公網 IPv4 與選中的節點。它依本機網卡和閘道選路，優先選有線網路，保留既有的 VM 專用路由。自行新增的單一 VM 路由會在換網路或登入後重新檢查。TUN 使用 gVisor、MTU 1280、自動及嚴格路由。Windows 防火牆透過三條規則封鎖實體網卡直連、公網 IPv6 和非 TUN 來源的公網 IPv4。VM 端點和本機回環是例外。
 
-TUN 啟用期間請讓 v2rayN 在背景執行。若退出 v2rayN，斷線封鎖仍會生效。Claude Brave 的專用 IAP 代理可以獨立使用，開啟全域 TUN 後，本機其他程式的公網 IPv4 也會使用台灣節點。
+工作排程器的 `TaiwanVpsGuard-AutoCheck` 在登入及每分鐘檢查一次。面板關閉後仍有效。出口檢查連續三次連線失敗才會重連。TUN 路由消失會先等待六秒再確認。恢復失敗時維持封鎖，重試間隔最長五分鐘。若節點、網卡保護或程式雜湊不符，會暫停自動重啟。檢查 `%ProgramFiles%\TaiwanVpsGuard\status.log`，確認設定或更新來源後，從面板關閉再重新啟用。
+
+要停止自動重連並解除封鎖，請按「關閉全域 TUN」，單獨退出 v2rayN 會觸發重連。面板無法開啟時，執行 `Restore-Taiwan-VPS-Network.cmd`。解除封鎖後若需完全直連，再從 v2rayN 選「系統代理 → 清除系統代理」。每台電腦的排程、防火牆、節點及登入資料皆獨立。
 
 ## 從網頁使用 VM 上的 Claude Code
 
