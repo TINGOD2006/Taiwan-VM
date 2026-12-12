@@ -1,5 +1,6 @@
 """Windows control panel for the existing Taiwan TUN guard."""
 import json
+import hashlib
 import os
 import queue
 import subprocess
@@ -42,6 +43,12 @@ $proxy=Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVe
     recovery=(Test-Path -LiteralPath (Join-Path $guard 'Restore.ps1'))
     automatic=($null -ne $monitor -and $monitor.State -ne 'Disabled')
     health=$health.status
+    reason=$health.reason
+    last_issue=$health.lastIssue
+    uplink=$health.uplink
+    https_ms=$health.httpsMs
+    vm_ms=$health.vmMs
+    vm_failures=$health.vmTimeouts
     age=([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$health.checked)
     client=[bool](Get-Process -Name v2rayN -ErrorAction SilentlyContinue)
 } | ConvertTo-Json -Compress
@@ -80,7 +87,50 @@ def snapshot():
     result = powershell(STATUS, timeout=40)
     if result.returncode:
         raise RuntimeError("無法讀取 Windows 網路狀態。請按重新整理。")
-    return json.loads(result.stdout)
+    state = json.loads(result.stdout)
+    state["upgrade"] = False
+    if state["managed"] and state["recovery"] and state["automatic"]:
+        # ZIP downloads and Windows git checkouts can use different line endings.
+        def digest(path):
+            return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest()
+
+        state["upgrade"] = digest(GUARD / "Restore.ps1") != digest(HERE / "TaiwanVpsGuard.ps1")
+    return state
+
+
+DIAGNOSIS = {
+    "offline": "實體網卡沒有可用閘道",
+    "vm-path": "無法連上台灣 VM 的 TCP 443",
+    "tun-down": "TUN 路由消失",
+    "core-down": "本機代理埠未啟動",
+    "dns-suspected": "數字位址可通，疑似 DNS 或網域連線異常",
+    "tun-path": "代理可用，全域 TUN 路徑異常",
+    "relay-or-upstream": "VM 可達，代理或上游網站未回應",
+    "vpn-conflict": "Surfshark 路由衝突",
+    "route-error": "專用路由設定失敗",
+    "exit-mismatch": "出口與台灣 VM 不符",
+    "profile-invalid": "請核對 v2rayN 節點設定",
+    "guard-invalid": "請核對防火牆規則及網卡",
+    "client-changed": "v2rayN 已變更，請確認版本並重新啟用",
+    "retry-ok": "主站未通，重試驗證成功",
+}
+
+
+def link_summary(s):
+    if not s.get("managed"):
+        return "尚未啟用"
+    if s.get("age", 0) > 180:
+        return "檢查紀錄已過期"
+    reason = s.get("reason")
+    if reason in DIAGNOSIS:
+        return DIAGNOSIS[reason]
+    if s.get("health") != "healthy" or s.get("https_ms") is None:
+        return "等待檢查"
+    path = {"ethernet": "有線", "wireless-or-other": "無線或其他", "custom": "既有路由"}
+    tcp = f"VM {s['vm_ms']} ms" if s.get("vm_ms") is not None else "VM 握手未完成"
+    if s.get("vm_failures") and s.get("vm_ms") is not None:
+        tcp += "（重試）"
+    return f"{path.get(s.get('uplink'), '台灣')} · {tcp} · HTTPS {s['https_ms']} ms"
 
 
 def describe(s):
@@ -149,6 +199,7 @@ class Panel:
         self.switching = False
         self.can_start = self.can_restore = self.can_recover = False
         self.install_auto = False
+        self.update_auto = False
         self.status = tk.StringVar(value="正在讀取網路狀態…")
         self.feedback = tk.StringVar()
         self.fields = {}
@@ -160,7 +211,7 @@ class Panel:
                  font=("Microsoft JhengHei UI", 12, "bold")).pack(anchor="w", pady=(11, 8))
         box = tk.Frame(body, bg="white", padx=12, pady=9)
         box.pack(fill="x")
-        for index, name in enumerate(("IPv4 對外路由", "斷線封鎖", "自動檢查與重連", "Windows 系統代理")):
+        for index, name in enumerate(("IPv4 對外路由", "斷線封鎖", "自動檢查與重連", "線路診斷", "Windows 系統代理")):
             self.fields[name] = tk.StringVar(value="讀取中")
             tk.Label(box, text=name, bg="white", fg="#475854").grid(row=index, column=0, sticky="w", pady=3)
             tk.Label(box, textvariable=self.fields[name], bg="white", fg="#152621").grid(
@@ -186,6 +237,8 @@ class Panel:
         label = "啟用全域 TUN"
         if self.can_recover:
             label = "啟用自動重連" if self.install_auto else "檢查並重連 TUN"
+            if self.update_auto:
+                label = "更新自動重連"
         self.on.configure(text=label,
                           state="normal" if available and (self.can_start or self.can_recover) else "disabled")
         self.off.configure(state="normal" if available and self.can_restore else "disabled")
@@ -264,15 +317,21 @@ class Panel:
                     elif s.get("health") == "healthy":
                         auto = "台灣出口已驗證"
                 self.fields["自動檢查與重連"].set(auto)
+                self.fields["線路診斷"].set(link_summary(s))
                 self.fields["Windows 系統代理"].set("已啟用" if s["manual"] else "自動設定腳本" if s["pac"] else "已關閉")
                 self.can_start, self.can_restore = start, restore
                 self.can_recover = restore and s["guarded"] and "surfshark" not in (s["nic"] or "").lower()
-                self.install_auto = self.can_recover and not s["automatic"]
+                self.update_auto = self.can_recover and s.get("upgrade", False)
+                self.install_auto = self.can_recover and (not s["automatic"] or self.update_auto)
                 if mode is True and not (s["guarded"] and restore and s["automatic"]):
                     error = error or "尚未確認 TUN 保護及自動重連排程均已生效。"
                 if mode is False and (s["managed"] or tun or s["rules"]):
                     error = error or "尚未確認全域 TUN 已完全還原。"
                 hint = "請先開啟 v2rayN 並選取台灣節點。" if not s["client"] and not restore else ""
+                issue = s.get("last_issue") or {}
+                if s["managed"] and s.get("health") == "healthy" and issue.get("reason") in DIAGNOSIS:
+                    when = datetime.fromtimestamp(issue["at"]).strftime("%m/%d %H:%M")
+                    hint = f"上次異常 {when} · {DIAGNOSIS[issue['reason']]}"
                 self.feedback.set(error or hint or "更新於 " + datetime.now().strftime("%H:%M:%S"))
             else:
                 self.status.set("狀態未知")

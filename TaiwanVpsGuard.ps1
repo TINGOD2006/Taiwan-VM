@@ -9,6 +9,12 @@ $normalStart = 'TaiwanVpsGuard-RestoreClient'
 $monitor = 'TaiwanVpsGuard-AutoCheck'
 $healthFile = Join-Path $guard 'health.json'
 $routeFile = Join-Path $guard 'managed-route.json'
+$script:diagnosis = 'checking'
+$script:probeMs = $null
+$script:probeName = $null
+$script:uplink = $null
+$script:vmMs = $null
+$script:vmTimeouts = 0
 $sysPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator permission is required.' }
@@ -17,6 +23,19 @@ function Set-GuardHealth([string]$status, [int]$failures = 0) {
     $now = [DateTimeOffset]::UtcNow
     $delay = if ($failures) { [math]::Min(300, 60 * [math]::Pow(2, [math]::Min(3,$failures-1))) } else { 0 }
     $value = @{status=$status; checked=$now.ToUnixTimeSeconds(); failures=$failures; retryAfter=$now.AddSeconds($delay).ToUnixTimeSeconds()}
+    $value.reason = $script:diagnosis
+    $value.probe = $script:probeName
+    $value.httpsMs = $script:probeMs
+    $value.uplink = $script:uplink
+    $value.vmMs = $script:vmMs
+    $value.vmTimeouts = $script:vmTimeouts
+    $value.lastIssue = $null
+    if (Test-Path -LiteralPath $healthFile) {
+        try { $value.lastIssue = (Get-Content -Raw -LiteralPath $healthFile | ConvertFrom-Json).lastIssue } catch {}
+    }
+    if ($script:diagnosis -notin 'checking','ok') {
+        $value.lastIssue = @{reason=$script:diagnosis; at=$value.checked}
+    }
     $tmp = Join-Path $guard ('health-' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         [IO.File]::WriteAllText($tmp,($value | ConvertTo-Json -Compress))
@@ -26,6 +45,14 @@ function Set-GuardHealth([string]$status, [int]$failures = 0) {
         }
         else { [IO.File]::Move($tmp,$healthFile) }
     } finally { if (Test-Path -LiteralPath $tmp) { [IO.File]::Delete($tmp) } }
+    # Only timing and diagnostic codes. Bound the history even on an always-on PC.
+    try {
+        $history = Join-Path $guard 'link-health.jsonl'
+        if ((Test-Path -LiteralPath $history) -and (Get-Item -LiteralPath $history).Length -ge 2MB) {
+            Move-Item -LiteralPath $history -Destination "$history.previous" -Force
+        }
+        $value | ConvertTo-Json -Compress | Add-Content -LiteralPath $history -Encoding UTF8
+    } catch { Write-Verbose 'Link history unavailable.' }
 }
 function Register-GuardMonitor {
     $who=[Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -101,15 +128,25 @@ function Sync-ManagedRoute([string]$endpoint) {
         Where-Object { $_.InterfaceIndex -in $adapters.ifIndex -and $_.NextHop -ne '0.0.0.0' } |
         Sort-Object @{Expression={if ($_.InterfaceIndex -in $wired) {0} else {1}}},
                     @{Expression={[int]$_.RouteMetric + [int]$_.InterfaceMetric}})
-    if (!$routes.Count) {return}
+    if (!$routes.Count) {
+        $script:diagnosis='offline'
+        throw 'No active physical IPv4 gateway.'
+    }
     $best=$routes[0]
+    $script:uplink=if ($best.InterfaceIndex -in $wired) {'ethernet'} else {'wireless-or-other'}
     if (Test-Path -LiteralPath $routeFile) {
         $owned=Get-Content -Raw -LiteralPath $routeFile | ConvertFrom-Json
         if ($owned.index -ne $best.InterfaceIndex -or $owned.gateway -ne $best.NextHop -or $owned.endpoint -ne $endpoint) {
             Remove-ManagedRoute
         }
     }
-    if (Get-NetRoute -DestinationPrefix $prefix -PolicyStore ActiveStore -ErrorAction SilentlyContinue) {return}
+    $current=@(Get-NetRoute -DestinationPrefix $prefix -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+    if ($current.Count) {
+        if ($current.Count -ne 1 -or $current[0].InterfaceIndex -ne $best.InterfaceIndex -or $current[0].NextHop -ne $best.NextHop) {
+            $script:uplink='custom'
+        }
+        return
+    }
     $record=@{endpoint=$endpoint;index=$best.InterfaceIndex;gateway=$best.NextHop}
     $null=New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $best.InterfaceIndex -NextHop $best.NextHop -RouteMetric 1 -PolicyStore ActiveStore
     try {
@@ -146,33 +183,83 @@ function Assert-IPv4([string]$address) {
 $vps = $VpsAddress
 if ((Test-Path -LiteralPath $guard) -and
     ((Get-Item -LiteralPath $guard).Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Unexpected guard path'}
+function Test-ExitSite([string]$site, [string]$socks='') {
+    $uri=[uri]$site
+    $script:probeName=$uri.Host
+    $options=if ($socks) { @('--proxy',$socks,'--noproxy','localhost') } else { @('--noproxy','*') }
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $response=@(& "$env:SystemRoot\System32\curl.exe" --disable @options -4 -fs --connect-timeout 4 --max-time 7 $site)
+    $code=$LASTEXITCODE
+    $script:probeMs=$timer.ElapsedMilliseconds
+    if ($code -ne 0) {return $false}
+    if ($uri.Host -eq 'checkip.amazonaws.com') {
+        $reported=($response -join '').Trim()
+    } else {
+        $reported=($response | Where-Object {$_ -match '^ip='} | Select-Object -First 1) -replace '^ip=',''
+        if ($reported -and $response -notcontains 'loc=TW') {
+            $script:diagnosis='exit-mismatch'
+            throw 'Country check failed. Guard remains active.'
+        }
+    }
+    if (!$reported) {return $false}
+    if ($reported -ne $vps) {
+        $script:diagnosis='exit-mismatch'
+        throw 'Unexpected egress. Guard remains active.'
+    }
+    return $true
+}
+function Test-RelayPort([string]$endpoint) {
+    foreach ($attempt in 1..2) {
+        $tcp=[Net.Sockets.TcpClient]::new()
+        try {
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            $connect=$tcp.ConnectAsync([Net.IPAddress]::Parse($endpoint),443)
+            if ($connect.Wait(2200) -and $tcp.Connected) {
+                $script:vmMs=$watch.ElapsedMilliseconds
+                return $true
+            }
+        } catch { Write-Verbose 'Relay TCP probe failed.' }
+        finally { $tcp.Dispose() }
+        $script:vmTimeouts++
+    }
+    return $false
+}
+function Get-LinkFailure([string]$clientRoot, [bool]$hasTunnel) {
+    if (!(Test-RelayPort $vps)) {return 'vm-path'}
+    if (!$hasTunnel) {return 'tun-down'}
+    $profile=Get-Content -LiteralPath (Join-Path $clientRoot 'binConfigs\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $port=($profile.inbounds | Where-Object tag -eq 'socks' | Select-Object -First 1).port
+    if (!$port -or !(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+        return 'core-down'
+    }
+    if (Test-ExitSite 'https://1.1.1.1/cdn-cgi/trace') {return 'dns-suspected'}
+    $proxy="socks5h://127.0.0.1:$port"
+    if ((Test-ExitSite 'https://www.cloudflare.com/cdn-cgi/trace' $proxy) -or
+        (Test-ExitSite 'https://checkip.amazonaws.com/' $proxy)) {return 'tun-path'}
+    return 'relay-or-upstream'
+}
 function Wait-TaiwanEgress([string]$url,[string]$phase,[switch]$CheckExisting) {
     # An installed TUN route can precede a working Windows DNS resolver.
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     $attempt = 0
     do {
         $attempt++
-        if ($CheckExisting -and $attempt % 2 -eq 0) {
-            $probeUrl = 'https://speed.cloudflare.com/cdn-cgi/trace'
-        } else {
-            $probeUrl = $url
+        $probeUrl=$url
+        if ($CheckExisting -or $phase -eq 'Recovered DNS/HTTPS') {
+            $sites=@($url,'https://checkip.amazonaws.com/','https://speed.cloudflare.com/cdn-cgi/trace')
+            $probeUrl=$sites[($attempt-1) % $sites.Count]
         }
-        $result = & "$env:SystemRoot\System32\curl.exe" --disable --noproxy '*' -4 -fs --connect-timeout 6 --max-time 10 $probeUrl
-        $code = $LASTEXITCODE
-        if ($code -eq 0) {
-            $trace = $result -join [Environment]::NewLine
-            if ($trace -notmatch "(?m)^ip=$([regex]::Escape($vps))\s*$" -or $trace -notmatch '(?m)^loc=TW\s*$') {
-                throw "$phase returned an unexpected egress; aborting."
-            }
+        if (Test-ExitSite $probeUrl) {
+            $script:diagnosis=if ($attempt -gt 1) {'retry-ok'} else {'ok'}
             if (!$AutoCheck -or $attempt -gt 1) { Log "$phase passed on attempt $attempt." }
             if ($CheckExisting) { return $true }
             return
         }
-        Log "$phase waiting for tunnel/DNS (attempt $attempt, curl $code)."
+        Log "$phase failed at $script:probeName (attempt $attempt)."
         if ($CheckExisting -and $attempt -ge 3) { return $false }
         Start-Sleep -Seconds 2
     } while ($deadline.Elapsed.TotalSeconds -lt 42)
-    throw "$phase timed out waiting for a verified Taiwan exit (curl $code)."
+    throw "$phase timed out waiting for a verified Taiwan exit."
 }
 function Test-Blocked([string]$url,[string]$family='-4'){
     # Windows PowerShell maps native stderr into an ErrorRecord.
@@ -202,6 +289,7 @@ function Assert-NoSurfsharkConflict([string]$endpoint) {
     foreach ($destination in @('1.1.1.1','203.0.113.1',$endpoint)) {
         $selected = Get-SelectedInternetRoute $destination
         if ($selected.InterfaceAlias -match 'Surfshark') {
+            $script:diagnosis='vpn-conflict'
             throw 'Surfshark controls the active route. Disconnect Surfshark before starting or reconnecting Taiwan TUN.'
         }
     }
@@ -297,8 +385,16 @@ if ($Recover -or $AutoCheck -or $EnableAuto) {
     if (Get-ScheduledTask -TaskName $watchdog -ErrorAction SilentlyContinue) {throw 'A TUN transition is in progress.'}
     $saved = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
     $root = $saved.root
-    $vps = Proxy-Address $root
-    Assert-GuardRules $vps
+    try {
+        $script:diagnosis='profile-invalid'
+        $vps = Proxy-Address $root
+        $script:diagnosis='guard-invalid'
+        Assert-GuardRules $vps
+        $script:diagnosis='checking'
+    } catch {
+        Set-GuardHealth 'blocked' 1
+        throw
+    }
     if ($EnableAuto) {
         Install-GuardMonitor $root
         Log 'Automatic guarded TUN checks enabled.'
@@ -311,19 +407,32 @@ if ($Recover -or $AutoCheck -or $EnableAuto) {
     }
     try {
         Assert-NoSurfsharkConflict $vps
+        $script:diagnosis='route-error'
         Sync-ManagedRoute $vps
-        if (Get-TunnelAddress) {
+        $script:diagnosis='checking'
+        $hasTunnel=[bool](Get-TunnelAddress)
+        if ($hasTunnel) {
             if (Wait-TaiwanEgress 'https://www.cloudflare.com/cdn-cgi/trace' 'Existing TUN' -CheckExisting) {
+                # A single fresh handshake can fail while established traffic is fine.
+                $null=Test-RelayPort $vps
                 Set-GuardHealth 'healthy'
                 return
             }
-            Log 'Three consecutive egress checks failed. Performing one guarded reconnect.'
+            Log 'Three egress probes failed. Checking the path before restarting.'
         } elseif ($AutoCheck) {
             # Allow roaming or a just-started TUN to settle without stopping the client.
             foreach ($attempt in 1..2) {
                 Start-Sleep -Seconds 3
                 if (Get-TunnelAddress) {return}
             }
+        }
+        $script:diagnosis=Get-LinkFailure $root $hasTunnel
+        if ($script:diagnosis -eq 'vm-path') {
+            # Restarting the local client cannot restore an unreachable upstream.
+            Set-GuardHealth 'blocked' 0
+            if ($health.reason -ne 'vm-path') {Log 'VM TCP 443 unreachable. Keeping the guard and retrying next minute.'}
+            if ($AutoCheck) {return}
+            throw 'VM TCP 443 unreachable. Guard remains active.'
         }
         if ($AutoCheck -and $health.retryAfter -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {return}
         if (!(Test-Path -LiteralPath $stateFile) -or (Get-ScheduledTask -TaskName $watchdog -ErrorAction SilentlyContinue)) {
@@ -334,11 +443,12 @@ if ($Recover -or $AutoCheck -or $EnableAuto) {
         if ($AutoCheck) {
             $pinned=Get-Content -LiteralPath (Join-Path $guard 'client.sha256') -TotalCount 1
             if ((Get-FileHash -LiteralPath (Join-Path $root 'v2rayN.exe')).Hash -ne $pinned) {
+                $script:diagnosis='client-changed'
                 throw 'The v2rayN executable changed. Re-enable automatic checks from the panel.'
             }
         }
         Set-GuardHealth 'recovering' $failures
-        Log 'Recovering TUN with existing firewall guard still active.'
+        Log "Recovering TUN with existing firewall guard still active ($script:diagnosis)."
         Stop-Client $root
         Set-Tun $root $true
         $null = Start-TunClient $root

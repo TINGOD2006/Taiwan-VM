@@ -20,3 +20,7 @@ guiLogs/
 *Reality*.txt
 *Reality*.json
 *Reality*.png
+profile.bin
+node.endpoint
+link-health.jsonl*
+managed-route.json
